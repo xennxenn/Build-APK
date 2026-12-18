@@ -36,9 +36,13 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
@@ -84,6 +88,13 @@ fun MovieDetailScreen(
 ) {
   BackHandler(onBack = onBack)
   val horizontalPad = if (isWideLayout) 36.dp else 18.dp
+  val successDetail = (detailState as? UiLoadState.Success)?.data
+  val playButtonFocusRequester = remember(successDetail?.url) { FocusRequester() }
+  LaunchedEffect(successDetail?.url, successDetail?.sources?.isNotEmpty()) {
+    if (successDetail != null && successDetail.sources.isNotEmpty()) {
+      runCatching { playButtonFocusRequester.requestFocus() }
+    }
+  }
 
   Box(modifier = modifier.fillMaxSize().background(ObsidianVoid)) {
     // Full-bleed atmospheric backdrop
@@ -159,6 +170,8 @@ fun MovieDetailScreen(
 
         is UiLoadState.Error -> {
           item {
+            val retryFocus = remember { FocusRequester() }
+            LaunchedEffect(Unit) { runCatching { retryFocus.requestFocus() } }
             Column(
               modifier = Modifier.fillMaxWidth().padding(32.dp),
               horizontalAlignment = Alignment.CenterHorizontally,
@@ -174,6 +187,7 @@ fun MovieDetailScreen(
                 icon = Icons.Rounded.Refresh,
                 primary = true,
                 onClick = onRetry,
+                modifier = Modifier.focusRequester(retryFocus),
               )
             }
           }
@@ -213,6 +227,7 @@ fun MovieDetailScreen(
                   canResume = canResume,
                   onPlaySource = onPlaySource,
                   onToggleFavorite = onToggleFavorite,
+                  playButtonFocusRequester = playButtonFocusRequester,
                   modifier = Modifier.weight(1f),
                 )
               }
@@ -253,6 +268,7 @@ fun MovieDetailScreen(
                   canResume = canResume,
                   onPlaySource = onPlaySource,
                   onToggleFavorite = onToggleFavorite,
+                  playButtonFocusRequester = playButtonFocusRequester,
                   showTitleAndBadges = false,
                 )
               }
@@ -432,6 +448,7 @@ private fun DetailMetaAndActions(
   canResume: Boolean,
   onPlaySource: (MovieDetail, VideoServerSource, Long) -> Unit,
   onToggleFavorite: (MovieDetail) -> Unit,
+  playButtonFocusRequester: FocusRequester,
   modifier: Modifier = Modifier,
   showTitleAndBadges: Boolean = true,
 ) {
@@ -483,7 +500,7 @@ private fun DetailMetaAndActions(
               if (canResume) historyEntry?.positionMs ?: 0L else 0L,
             )
           },
-          modifier = Modifier.testTag("detail_play_button"),
+          modifier = Modifier.focusRequester(playButtonFocusRequester).testTag("detail_play_button"),
         )
       }
 

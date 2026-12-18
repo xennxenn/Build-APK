@@ -39,6 +39,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
@@ -108,6 +110,10 @@ fun HomeScreen(
     }
 
     is UiLoadState.Error -> {
+      val retryFocusRequester = remember { FocusRequester() }
+      LaunchedEffect(Unit) {
+        runCatching { retryFocusRequester.requestFocus() }
+      }
       Box(modifier = modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
         Column(
           horizontalAlignment = Alignment.CenterHorizontally,
@@ -138,7 +144,7 @@ fun HomeScreen(
               icon = Icons.Rounded.Refresh,
               primary = true,
               onClick = onRefresh,
-              modifier = Modifier.testTag("home_retry_button"),
+              modifier = Modifier.focusRequester(retryFocusRequester).testTag("home_retry_button"),
             )
             CinemaActionButton(
               text = stringResource(R.string.nav_profiles),
@@ -293,7 +299,6 @@ fun HomeScreen(
                           .background(
                             if (active) CinemaCrimson else Color.White.copy(alpha = 0.25f)
                           )
-                          .clickable { heroIndex = idx }
                     )
                   }
                 }

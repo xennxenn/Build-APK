@@ -31,9 +31,15 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
+import android.view.KeyEvent as AndroidKeyEvent
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.FocusDirection
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.input.ImeAction
@@ -65,6 +71,7 @@ fun SearchScreen(
   modifier: Modifier = Modifier,
 ) {
   val horizontalPad = if (isWideLayout) 28.dp else 16.dp
+  val focusManager = LocalFocusManager.current
 
   Column(modifier = modifier.fillMaxSize().padding(top = 16.dp)) {
     Text(
@@ -126,7 +133,23 @@ fun SearchScreen(
           ),
         keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
         keyboardActions = KeyboardActions(onSearch = { onSearchSubmit(null) }),
-        modifier = Modifier.weight(1f).testTag("search_input"),
+        modifier =
+          Modifier.weight(1f)
+            .onPreviewKeyEvent { keyEvent ->
+              if (keyEvent.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
+              when (keyEvent.nativeKeyEvent.keyCode) {
+                AndroidKeyEvent.KEYCODE_DPAD_DOWN -> {
+                  focusManager.moveFocus(FocusDirection.Down)
+                  true
+                }
+                AndroidKeyEvent.KEYCODE_DPAD_UP -> {
+                  focusManager.moveFocus(FocusDirection.Up)
+                  true
+                }
+                else -> false
+              }
+            }
+            .testTag("search_input"),
       )
 
       CinemaActionButton(

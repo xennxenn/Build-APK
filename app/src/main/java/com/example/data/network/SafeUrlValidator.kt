@@ -4,7 +4,7 @@ import java.net.InetAddress
 import java.net.URI
 
 object SafeUrlValidator {
-  const val DEFAULT_BASE_URL = "https://www.123-hdr.com/"
+  const val DEFAULT_BASE_URL = "https://www.037-hddmovies.com/"
 
   fun normalizeBaseUrl(raw: String): String {
     val trimmed = raw.trim()

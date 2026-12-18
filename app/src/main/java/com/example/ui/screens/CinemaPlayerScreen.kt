@@ -16,9 +16,11 @@ import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.focusable
 import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsFocusedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -38,6 +40,7 @@ import androidx.compose.material.icons.rounded.Cast
 import androidx.compose.material.icons.rounded.ClosedCaption
 import androidx.compose.material.icons.rounded.Dns
 import androidx.compose.material.icons.rounded.Forward10
+import androidx.compose.material.icons.rounded.Language
 import androidx.compose.material.icons.rounded.OpenInBrowser
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
@@ -103,6 +106,7 @@ import com.example.ui.components.CinemaActionButton
 import com.example.ui.components.CinemaBadge
 import com.example.ui.theme.CinemaCrimson
 import com.example.ui.theme.EmeraldLive
+import com.example.ui.theme.FocusRingWhite
 import com.example.ui.theme.ObsidianCard
 import com.example.ui.theme.ObsidianVoid
 import com.example.ui.theme.ProjectorGold
@@ -129,6 +133,7 @@ fun CinemaPlayerScreen(
   onSwitchSource: (VideoServerSource, Boolean) -> Unit,
   onSaveProgress: (Long, Long) -> Unit,
   onClose: (Long, Long) -> Unit,
+  onOpenProfiles: (Long, Long) -> Unit,
   modifier: Modifier = Modifier,
 ) {
   val context = LocalContext.current
@@ -198,6 +203,7 @@ fun CinemaPlayerScreen(
       launchedExternalOnce = true
       ExternalPlayerLauncher.launchPreferredPlayer(
         context = context,
+        okHttpClient = okHttpClient,
         preference = preferredPlayer,
         streamUrl = resolved.streamUrl,
         title = "${session.detail.title} (${session.selectedTrack.shortBadge})",
@@ -342,9 +348,27 @@ fun CinemaPlayerScreen(
   }
 
   val rootFocusRequester = remember { FocusRequester() }
-  LaunchedEffect(useNativeExoPlayer) {
-    if (useNativeExoPlayer) {
-      runCatching { rootFocusRequester.requestFocus() }
+  val playPauseFocusRequester = remember { FocusRequester() }
+  val handoffFocusRequester = remember { FocusRequester() }
+  val choiceFocusRequester = remember { FocusRequester() }
+  val errorFocusRequester = remember { FocusRequester() }
+  val activeError = playerError ?: session.errorMessage
+
+  // Route TV remote focus cleanly between player root (when HUD hidden) and HUD / overlays (when visible)
+  LaunchedEffect(
+    useNativeExoPlayer,
+    showControls,
+    showExternalHandoffCard,
+    needsExternalBrowserChoice,
+    activeError,
+  ) {
+    delay(60L)
+    when {
+      activeError != null -> runCatching { errorFocusRequester.requestFocus() }
+      showExternalHandoffCard -> runCatching { handoffFocusRequester.requestFocus() }
+      needsExternalBrowserChoice -> runCatching { choiceFocusRequester.requestFocus() }
+      useNativeExoPlayer && showControls -> runCatching { playPauseFocusRequester.requestFocus() }
+      useNativeExoPlayer && !showControls -> runCatching { rootFocusRequester.requestFocus() }
     }
   }
 
@@ -359,12 +383,80 @@ fun CinemaPlayerScreen(
           if (keyEvent.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
           val nativeKey = keyEvent.nativeKeyEvent.keyCode
           val player = exoPlayer
+          // Keep HUD open while user is actively pressing remote keys
+          if (showControls) {
+            lastInteractionToken++
+          }
           when (nativeKey) {
-            AndroidKeyEvent.KEYCODE_MEDIA_PLAY_PAUSE -> {
+            AndroidKeyEvent.KEYCODE_MEDIA_PLAY_PAUSE,
+            AndroidKeyEvent.KEYCODE_SPACE -> {
               if (player != null) {
                 if (player.isPlaying) player.pause() else player.play()
                 showControls = true
                 lastInteractionToken++
+                return@onPreviewKeyEvent true
+              }
+              false
+            }
+
+            AndroidKeyEvent.KEYCODE_MEDIA_PLAY -> {
+              if (player != null) {
+                player.play()
+                showControls = true
+                lastInteractionToken++
+                return@onPreviewKeyEvent true
+              }
+              false
+            }
+
+            AndroidKeyEvent.KEYCODE_MEDIA_PAUSE -> {
+              if (player != null) {
+                player.pause()
+                showControls = true
+                lastInteractionToken++
+                return@onPreviewKeyEvent true
+              }
+              false
+            }
+
+            AndroidKeyEvent.KEYCODE_MEDIA_REWIND -> {
+              if (useNativeExoPlayer && player != null) {
+                val target = (player.currentPosition - 10_000L).coerceAtLeast(0L)
+                player.seekTo(target)
+                currentPositionMs = target
+                seekFeedbackText = "-10 วิ"
+                lastInteractionToken++
+                return@onPreviewKeyEvent true
+              }
+              false
+            }
+
+            AndroidKeyEvent.KEYCODE_MEDIA_FAST_FORWARD -> {
+              if (useNativeExoPlayer && player != null) {
+                val maxDur = totalDurationMs.takeIf { it > 0L } ?: Long.MAX_VALUE
+                val target = (player.currentPosition + 10_000L).coerceAtMost(maxDur)
+                player.seekTo(target)
+                currentPositionMs = target
+                seekFeedbackText = "+10 วิ"
+                lastInteractionToken++
+                return@onPreviewKeyEvent true
+              }
+              false
+            }
+
+            AndroidKeyEvent.KEYCODE_MEDIA_NEXT,
+            AndroidKeyEvent.KEYCODE_CHANNEL_UP -> {
+              if (hasNextEpisode) {
+                onSwitchSource(trackSources[currentSourceIdx + 1], false)
+                return@onPreviewKeyEvent true
+              }
+              false
+            }
+
+            AndroidKeyEvent.KEYCODE_MEDIA_PREVIOUS,
+            AndroidKeyEvent.KEYCODE_CHANNEL_DOWN -> {
+              if (hasPrevEpisode) {
+                onSwitchSource(trackSources[currentSourceIdx - 1], false)
                 return@onPreviewKeyEvent true
               }
               false
@@ -380,7 +472,7 @@ fun CinemaPlayerScreen(
               false
             }
 
-            AndroidKeyEvent.KEYCODE_DPAD_LEFT, AndroidKeyEvent.KEYCODE_MEDIA_REWIND -> {
+            AndroidKeyEvent.KEYCODE_DPAD_LEFT -> {
               if (useNativeExoPlayer && !showControls && player != null) {
                 val target = (player.currentPosition - 10_000L).coerceAtLeast(0L)
                 player.seekTo(target)
@@ -392,7 +484,7 @@ fun CinemaPlayerScreen(
               false
             }
 
-            AndroidKeyEvent.KEYCODE_DPAD_RIGHT, AndroidKeyEvent.KEYCODE_MEDIA_FAST_FORWARD -> {
+            AndroidKeyEvent.KEYCODE_DPAD_RIGHT -> {
               if (useNativeExoPlayer && !showControls && player != null) {
                 val maxDur = totalDurationMs.takeIf { it > 0L } ?: Long.MAX_VALUE
                 val target = (player.currentPosition + 10_000L).coerceAtMost(maxDur)
@@ -406,10 +498,19 @@ fun CinemaPlayerScreen(
             }
 
             AndroidKeyEvent.KEYCODE_DPAD_UP,
-            AndroidKeyEvent.KEYCODE_DPAD_DOWN,
-            AndroidKeyEvent.KEYCODE_MENU -> {
+            AndroidKeyEvent.KEYCODE_DPAD_DOWN -> {
               if (useNativeExoPlayer && !showControls) {
                 showControls = true
+                lastInteractionToken++
+                return@onPreviewKeyEvent true
+              }
+              false
+            }
+
+            AndroidKeyEvent.KEYCODE_MENU,
+            AndroidKeyEvent.KEYCODE_INFO -> {
+              if (useNativeExoPlayer) {
+                showControls = !showControls
                 lastInteractionToken++
                 return@onPreviewKeyEvent true
               }
@@ -462,7 +563,6 @@ fun CinemaPlayerScreen(
     }
 
     // 2a. External Player Handoff Card (when user selected VLC / MX Player / Chooser as default)
-    val activeError = playerError ?: session.errorMessage
     if (showExternalHandoffCard && resolved != null && activeError == null) {
       Box(
         modifier = Modifier.fillMaxSize().background(ObsidianVoid.copy(alpha = 0.94f)),
@@ -503,13 +603,14 @@ fun CinemaPlayerScreen(
                 onClick = {
                   ExternalPlayerLauncher.openInVlc(
                     context = context,
+                    okHttpClient = okHttpClient,
                     streamUrl = resolved.streamUrl,
                     title = "${session.detail.title} (${session.selectedTrack.shortBadge})",
                     headers = resolved.headers,
                     isHls = resolved.isHls,
                   )
                 },
-                modifier = Modifier.testTag("player_handoff_vlc"),
+                modifier = Modifier.focusRequester(handoffFocusRequester).testTag("player_handoff_vlc"),
               )
               CinemaActionButton(
                 text = "เปิดด้วย MX Player",
@@ -518,6 +619,7 @@ fun CinemaPlayerScreen(
                 onClick = {
                   ExternalPlayerLauncher.openInMxPlayer(
                     context = context,
+                    okHttpClient = okHttpClient,
                     streamUrl = resolved.streamUrl,
                     title = "${session.detail.title} (${session.selectedTrack.shortBadge})",
                     headers = resolved.headers,
@@ -533,6 +635,7 @@ fun CinemaPlayerScreen(
                 onClick = {
                   ExternalPlayerLauncher.openWithChooser(
                     context = context,
+                    okHttpClient = okHttpClient,
                     streamUrl = resolved.streamUrl,
                     title = "${session.detail.title} (${session.selectedTrack.shortBadge})",
                     headers = resolved.headers,
@@ -585,7 +688,7 @@ fun CinemaPlayerScreen(
               overflow = TextOverflow.Ellipsis,
             )
             Text(
-              text = "เซิร์ฟเวอร์นี้ใช้ระบบเข้ารหัสตัวเล่นผ่านเว็บ แนะนำเปิดเล่นผ่านเบราว์เซอร์ของเครื่อง หรือลองส่งไปเปิดใน VLC / MX Player:",
+              text = "เซิร์ฟเวอร์นี้ล็อกตัวเล่นไว้ในหน้าเว็บ (ไม่มีลิงก์สตรีมตรงสำหรับเล่นในแอปหรือ VLC) แนะนำให้เปิดดูผ่านเบราว์เซอร์ เปลี่ยนเซิร์ฟเวอร์ หรือสลับไปใช้โปรไฟล์เว็บอื่น:",
               style = MaterialTheme.typography.bodyMedium,
               color = MaterialTheme.colorScheme.onSurfaceVariant,
               textAlign = TextAlign.Center,
@@ -596,45 +699,20 @@ fun CinemaPlayerScreen(
               verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
               val safeExternal = resolved.streamUrl
-              if (safeExternal.startsWith("https://", ignoreCase = true) && SafeUrlValidator.isSafeExternalUrl(safeExternal)) {
+              val canOpenBrowser =
+                safeExternal.startsWith("https://", ignoreCase = true) &&
+                  SafeUrlValidator.isSafeExternalUrl(safeExternal)
+              if (canOpenBrowser) {
                 CinemaActionButton(
                   text = "เปิดเล่นในเบราว์เซอร์ (แนะนำ)",
                   icon = Icons.Rounded.OpenInBrowser,
                   primary = true,
                   onClick = { ExternalPlayerLauncher.openInBrowser(context, safeExternal) },
-                  modifier = Modifier.testTag("player_open_external_browser"),
+                  modifier =
+                    Modifier.focusRequester(choiceFocusRequester)
+                      .testTag("player_open_external_browser"),
                 )
               }
-              CinemaActionButton(
-                text = "เปิดด้วย VLC",
-                icon = Icons.Rounded.Cast,
-                primary = false,
-                onClick = {
-                  ExternalPlayerLauncher.openInVlc(
-                    context = context,
-                    streamUrl = resolved.streamUrl,
-                    title = "${session.detail.title} (${session.selectedTrack.shortBadge})",
-                    headers = resolved.headers,
-                    isHls = resolved.isHls,
-                  )
-                },
-                modifier = Modifier.testTag("player_choice_vlc"),
-              )
-              CinemaActionButton(
-                text = "เปิดด้วย MX Player",
-                icon = Icons.Rounded.Cast,
-                primary = false,
-                onClick = {
-                  ExternalPlayerLauncher.openInMxPlayer(
-                    context = context,
-                    streamUrl = resolved.streamUrl,
-                    title = "${session.detail.title} (${session.selectedTrack.shortBadge})",
-                    headers = resolved.headers,
-                    isHls = resolved.isHls,
-                  )
-                },
-                modifier = Modifier.testTag("player_choice_mx"),
-              )
               if (session.detail.sources.size > 1) {
                 val nextServer =
                   session.detail.sources[
@@ -649,6 +727,16 @@ fun CinemaPlayerScreen(
                   modifier = Modifier.testTag("player_choice_switch_server"),
                 )
               }
+              CinemaActionButton(
+                text = "สลับโปรไฟล์เว็บอื่น",
+                icon = Icons.Rounded.Language,
+                primary = !canOpenBrowser,
+                onClick = { onOpenProfiles(currentPositionMs, totalDurationMs) },
+                modifier =
+                  Modifier.then(
+                    if (!canOpenBrowser) Modifier.focusRequester(choiceFocusRequester) else Modifier
+                  ).testTag("player_choice_switch_profile"),
+              )
               val alternateTrack =
                 if (session.selectedTrack == AudioTrack.THAI_DUB) AudioTrack.THAI_SUB
                 else AudioTrack.THAI_DUB
@@ -733,35 +821,36 @@ fun CinemaPlayerScreen(
               color = TheaterSnow,
               textAlign = TextAlign.Center,
             )
+            val isDbOrServerOutage =
+              activeError.contains("database", ignoreCase = true) ||
+                activeError.contains("ฐานข้อมูลล่ม") ||
+                activeError.contains("HTTP 5")
             FlowRow(
               horizontalArrangement = Arrangement.spacedBy(10.dp, Alignment.CenterHorizontally),
               verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
-              val externalUrl = resolved?.streamUrl ?: session.currentSource.embedOrPageUrl
-              val externalHeaders = resolved?.headers ?: mapOf("Referer" to session.currentSource.refererUrl)
-              val externalIsHls = resolved?.isHls == true
-              CinemaActionButton(
-                text = "เปิดด้วย VLC / MX",
-                icon = Icons.Rounded.Cast,
-                primary = true,
-                onClick = {
-                  ExternalPlayerLauncher.openWithChooser(
-                    context = context,
-                    streamUrl = externalUrl,
-                    title = "${session.detail.title} (${session.selectedTrack.shortBadge})",
-                    headers = externalHeaders,
-                    isHls = externalIsHls,
-                  )
-                },
-                modifier = Modifier.testTag("player_error_open_external_player"),
-              )
-              if (externalUrl.startsWith("https://", ignoreCase = true) && SafeUrlValidator.isSafeExternalUrl(externalUrl)) {
+              val hasDirectMedia = resolved != null && resolved.isDirectMedia
+              val focusOnVlc = hasDirectMedia && resolved != null
+              val focusOnSwitchServer = !focusOnVlc && session.detail.sources.size > 1 && !isDbOrServerOutage
+              val focusOnSwitchProfile = !focusOnVlc && !focusOnSwitchServer
+              if (focusOnVlc && resolved != null) {
                 CinemaActionButton(
-                  text = "เปิดในเบราว์เซอร์",
-                  icon = Icons.Rounded.OpenInBrowser,
-                  primary = false,
-                  onClick = { ExternalPlayerLauncher.openInBrowser(context, externalUrl) },
-                  modifier = Modifier.testTag("player_error_open_browser"),
+                  text = "เปิดด้วย VLC / MX",
+                  icon = Icons.Rounded.Cast,
+                  primary = true,
+                  onClick = {
+                    ExternalPlayerLauncher.openWithChooser(
+                      context = context,
+                      okHttpClient = okHttpClient,
+                      streamUrl = resolved.streamUrl,
+                      title = "${session.detail.title} (${session.selectedTrack.shortBadge})",
+                      headers = resolved.headers,
+                      isHls = resolved.isHls,
+                    )
+                  },
+                  modifier =
+                    Modifier.focusRequester(errorFocusRequester)
+                      .testTag("player_error_open_external_player"),
                 )
               }
               if (session.detail.sources.size > 1) {
@@ -773,11 +862,41 @@ fun CinemaPlayerScreen(
                 CinemaActionButton(
                   text = stringResource(R.string.player_switch_server),
                   icon = Icons.Rounded.Dns,
-                  primary = false,
+                  primary = focusOnSwitchServer,
                   onClick = {
                     playerError = null
                     onSwitchSource(nextServer, true)
                   },
+                  modifier =
+                    Modifier.then(
+                      if (focusOnSwitchServer) Modifier.focusRequester(errorFocusRequester)
+                      else Modifier
+                    ).testTag("player_error_switch_server"),
+                )
+              }
+              CinemaActionButton(
+                text = "สลับโปรไฟล์เว็บอื่น",
+                icon = Icons.Rounded.Language,
+                primary = focusOnSwitchProfile,
+                onClick = { onOpenProfiles(currentPositionMs, totalDurationMs) },
+                modifier =
+                  Modifier.then(
+                    if (focusOnSwitchProfile) Modifier.focusRequester(errorFocusRequester)
+                    else Modifier
+                  ).testTag("player_error_switch_profile"),
+              )
+              val externalUrl = resolved?.streamUrl ?: session.currentSource.embedOrPageUrl
+              if (
+                !isDbOrServerOutage &&
+                  externalUrl.startsWith("https://", ignoreCase = true) &&
+                  SafeUrlValidator.isSafeExternalUrl(externalUrl)
+              ) {
+                CinemaActionButton(
+                  text = "เปิดในเบราว์เซอร์",
+                  icon = Icons.Rounded.OpenInBrowser,
+                  primary = false,
+                  onClick = { ExternalPlayerLauncher.openInBrowser(context, externalUrl) },
+                  modifier = Modifier.testTag("player_error_open_browser"),
                 )
               }
               CinemaActionButton(
@@ -889,7 +1008,7 @@ fun CinemaPlayerScreen(
           }
 
           Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-            if (resolved != null) {
+            if (resolved != null && resolved.isDirectMedia) {
               CinemaActionButton(
                 text = "VLC / MX",
                 icon = Icons.Rounded.Cast,
@@ -901,6 +1020,7 @@ fun CinemaPlayerScreen(
                   }
                   ExternalPlayerLauncher.openWithChooser(
                     context = context,
+                    okHttpClient = okHttpClient,
                     streamUrl = resolved.streamUrl,
                     title = "${session.detail.title} (${session.selectedTrack.shortBadge})",
                     headers = resolved.headers,
@@ -936,8 +1056,17 @@ fun CinemaPlayerScreen(
           if (exoPlayer != null) {
             val safeDuration = totalDurationMs.coerceAtLeast(1L)
             val sliderProgress = (currentPositionMs.toFloat() / safeDuration.toFloat()).coerceIn(0f, 1f)
+            val sliderInteractionSource = remember { MutableInteractionSource() }
+            val isSliderFocused by sliderInteractionSource.collectIsFocusedAsState()
             Row(
-              modifier = Modifier.fillMaxWidth(),
+              modifier =
+                Modifier.fillMaxWidth()
+                  .border(
+                    width = if (isSliderFocused) 2.dp else 0.dp,
+                    color = if (isSliderFocused) FocusRingWhite else Color.Transparent,
+                    shape = RoundedCornerShape(12.dp),
+                  )
+                  .padding(horizontal = if (isSliderFocused) 8.dp else 0.dp),
               verticalAlignment = Alignment.CenterVertically,
               horizontalArrangement = Arrangement.spacedBy(12.dp),
             ) {
@@ -954,13 +1083,39 @@ fun CinemaPlayerScreen(
                   currentPositionMs = targetMs
                   exoPlayer.seekTo(targetMs)
                 },
+                interactionSource = sliderInteractionSource,
                 colors =
                   SliderDefaults.colors(
-                    thumbColor = CinemaCrimson,
+                    thumbColor = if (isSliderFocused) FocusRingWhite else CinemaCrimson,
                     activeTrackColor = CinemaCrimson,
                     inactiveTrackColor = Color.White.copy(alpha = 0.26f),
                   ),
-                modifier = Modifier.weight(1f).testTag("player_timeline_slider"),
+                modifier =
+                  Modifier.weight(1f)
+                    .onPreviewKeyEvent { keyEvent ->
+                      if (keyEvent.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
+                      when (keyEvent.nativeKeyEvent.keyCode) {
+                        AndroidKeyEvent.KEYCODE_DPAD_LEFT -> {
+                          lastInteractionToken++
+                          val target = (exoPlayer.currentPosition - 10_000L).coerceAtLeast(0L)
+                          exoPlayer.seekTo(target)
+                          currentPositionMs = target
+                          seekFeedbackText = "-10 วิ"
+                          true
+                        }
+                        AndroidKeyEvent.KEYCODE_DPAD_RIGHT -> {
+                          lastInteractionToken++
+                          val maxDur = totalDurationMs.takeIf { it > 0L } ?: Long.MAX_VALUE
+                          val target = (exoPlayer.currentPosition + 10_000L).coerceAtMost(maxDur)
+                          exoPlayer.seekTo(target)
+                          currentPositionMs = target
+                          seekFeedbackText = "+10 วิ"
+                          true
+                        }
+                        else -> false
+                      }
+                    }
+                    .testTag("player_timeline_slider"),
               )
               Text(
                 text = formatPlaybackTime(totalDurationMs),
@@ -970,118 +1125,110 @@ fun CinemaPlayerScreen(
             }
           }
 
-          Row(
+          FlowRow(
             modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
           ) {
-            // Left playback transport controls
-            Row(
-              horizontalArrangement = Arrangement.spacedBy(10.dp),
-              verticalAlignment = Alignment.CenterVertically,
-            ) {
-              if (exoPlayer != null) {
-                CinemaActionButton(
-                  text = "-10 วิ",
-                  icon = Icons.Rounded.Replay10,
-                  primary = false,
-                  onClick = {
-                    lastInteractionToken++
-                    val target = (exoPlayer.currentPosition - 10_000L).coerceAtLeast(0L)
-                    exoPlayer.seekTo(target)
-                    currentPositionMs = target
-                  },
-                  modifier = Modifier.testTag("player_rewind_button"),
-                )
-                CinemaActionButton(
-                  text = if (isPlaying) "หยุดชั่วคราว" else "เล่นต่อ",
-                  icon = if (isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
-                  primary = true,
-                  onClick = {
-                    lastInteractionToken++
-                    if (exoPlayer.isPlaying) exoPlayer.pause() else exoPlayer.play()
-                  },
-                  modifier = Modifier.testTag("player_play_pause_button"),
-                )
-                CinemaActionButton(
-                  text = "+10 วิ",
-                  icon = Icons.Rounded.Forward10,
-                  primary = false,
-                  onClick = {
-                    lastInteractionToken++
-                    val maxDur = totalDurationMs.takeIf { it > 0L } ?: Long.MAX_VALUE
-                    val target = (exoPlayer.currentPosition + 10_000L).coerceAtMost(maxDur)
-                    exoPlayer.seekTo(target)
-                    currentPositionMs = target
-                  },
-                  modifier = Modifier.testTag("player_forward_button"),
-                )
-              }
-
-              if (hasPrevEpisode) {
-                CinemaActionButton(
-                  text = stringResource(R.string.player_prev_episode),
-                  icon = Icons.Rounded.SkipPrevious,
-                  primary = false,
-                  onClick = { onSwitchSource(trackSources[currentSourceIdx - 1], false) },
-                  modifier = Modifier.testTag("player_prev_ep_button"),
-                )
-              }
-              if (hasNextEpisode) {
-                CinemaActionButton(
-                  text = stringResource(R.string.player_next_episode),
-                  icon = Icons.Rounded.SkipNext,
-                  primary = false,
-                  onClick = { onSwitchSource(trackSources[currentSourceIdx + 1], false) },
-                  modifier = Modifier.testTag("player_next_ep_button"),
-                )
-              }
-            }
-
-            // Right utility controls: Thai Dub/Sub toggle, Server Switch, Aspect Ratio
-            Row(
-              horizontalArrangement = Arrangement.spacedBy(10.dp),
-              verticalAlignment = Alignment.CenterVertically,
-            ) {
-              val alternateTrack =
-                if (session.selectedTrack == AudioTrack.THAI_DUB) AudioTrack.THAI_SUB
-                else AudioTrack.THAI_DUB
-              if (session.detail.availableTracks.contains(alternateTrack)) {
-                CinemaActionButton(
-                  text = "สลับเป็น ${alternateTrack.displayName}",
-                  icon =
-                    if (alternateTrack == AudioTrack.THAI_DUB) Icons.Rounded.RecordVoiceOver
-                    else Icons.Rounded.ClosedCaption,
-                  primary = false,
-                  onClick = { onSwitchAudioTrack(alternateTrack) },
-                  modifier = Modifier.testTag("player_switch_track_button"),
-                )
-              }
-
-              if (session.detail.sources.size > 1) {
-                val nextServerIdx =
-                  (session.detail.sources.indexOfFirst { it.id == session.currentSource.id } + 1) %
-                    session.detail.sources.size
-                CinemaActionButton(
-                  text = stringResource(R.string.player_switch_server),
-                  icon = Icons.Rounded.Dns,
-                  primary = false,
-                  onClick = { onSwitchSource(session.detail.sources[nextServerIdx], true) },
-                  modifier = Modifier.testTag("player_switch_server_button"),
-                )
-              }
-
+            if (exoPlayer != null) {
               CinemaActionButton(
-                text = resizeModes[resizeModeIndex].second,
-                icon = Icons.Rounded.AspectRatio,
+                text = "-10 วิ",
+                icon = Icons.Rounded.Replay10,
                 primary = false,
                 onClick = {
                   lastInteractionToken++
-                  resizeModeIndex = (resizeModeIndex + 1) % resizeModes.size
+                  val target = (exoPlayer.currentPosition - 10_000L).coerceAtLeast(0L)
+                  exoPlayer.seekTo(target)
+                  currentPositionMs = target
+                  seekFeedbackText = "-10 วิ"
                 },
-                modifier = Modifier.testTag("player_aspect_button"),
+                modifier = Modifier.testTag("player_rewind_button"),
+              )
+              CinemaActionButton(
+                text = if (isPlaying) "หยุดชั่วคราว" else "เล่นต่อ",
+                icon = if (isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
+                primary = true,
+                onClick = {
+                  lastInteractionToken++
+                  if (exoPlayer.isPlaying) exoPlayer.pause() else exoPlayer.play()
+                },
+                modifier =
+                  Modifier.focusRequester(playPauseFocusRequester)
+                    .testTag("player_play_pause_button"),
+              )
+              CinemaActionButton(
+                text = "+10 วิ",
+                icon = Icons.Rounded.Forward10,
+                primary = false,
+                onClick = {
+                  lastInteractionToken++
+                  val maxDur = totalDurationMs.takeIf { it > 0L } ?: Long.MAX_VALUE
+                  val target = (exoPlayer.currentPosition + 10_000L).coerceAtMost(maxDur)
+                  exoPlayer.seekTo(target)
+                  currentPositionMs = target
+                  seekFeedbackText = "+10 วิ"
+                },
+                modifier = Modifier.testTag("player_forward_button"),
               )
             }
+
+            if (hasPrevEpisode) {
+              CinemaActionButton(
+                text = stringResource(R.string.player_prev_episode),
+                icon = Icons.Rounded.SkipPrevious,
+                primary = false,
+                onClick = { onSwitchSource(trackSources[currentSourceIdx - 1], false) },
+                modifier = Modifier.testTag("player_prev_ep_button"),
+              )
+            }
+            if (hasNextEpisode) {
+              CinemaActionButton(
+                text = stringResource(R.string.player_next_episode),
+                icon = Icons.Rounded.SkipNext,
+                primary = false,
+                onClick = { onSwitchSource(trackSources[currentSourceIdx + 1], false) },
+                modifier = Modifier.testTag("player_next_ep_button"),
+              )
+            }
+
+            val alternateTrack =
+              if (session.selectedTrack == AudioTrack.THAI_DUB) AudioTrack.THAI_SUB
+              else AudioTrack.THAI_DUB
+            if (session.detail.availableTracks.contains(alternateTrack)) {
+              CinemaActionButton(
+                text = "สลับเป็น ${alternateTrack.displayName}",
+                icon =
+                  if (alternateTrack == AudioTrack.THAI_DUB) Icons.Rounded.RecordVoiceOver
+                  else Icons.Rounded.ClosedCaption,
+                primary = false,
+                onClick = { onSwitchAudioTrack(alternateTrack) },
+                modifier = Modifier.testTag("player_switch_track_button"),
+              )
+            }
+
+            if (session.detail.sources.size > 1) {
+              val nextServerIdx =
+                (session.detail.sources.indexOfFirst { it.id == session.currentSource.id } + 1) %
+                  session.detail.sources.size
+              CinemaActionButton(
+                text = stringResource(R.string.player_switch_server),
+                icon = Icons.Rounded.Dns,
+                primary = false,
+                onClick = { onSwitchSource(session.detail.sources[nextServerIdx], true) },
+                modifier = Modifier.testTag("player_switch_server_button"),
+              )
+            }
+
+            CinemaActionButton(
+              text = resizeModes[resizeModeIndex].second,
+              icon = Icons.Rounded.AspectRatio,
+              primary = false,
+              onClick = {
+                lastInteractionToken++
+                resizeModeIndex = (resizeModeIndex + 1) % resizeModes.size
+              },
+              modifier = Modifier.testTag("player_aspect_button"),
+            )
           }
 
           Text(

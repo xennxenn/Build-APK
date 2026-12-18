@@ -39,17 +39,8 @@ class CineBeamRepository(
   val siteProfilesFlow: Flow<List<SiteProfileEntity>> = siteProfileDao.observeProfiles()
 
   suspend fun ensureDefaultProfilesSeeded() {
-    val existingCount = siteProfileDao.countProfiles()
-    if (existingCount == 0) {
-      siteProfileDao.upsertAll(SiteProfileEntity.DEFAULT_PROFILES)
-    } else {
-      // Ensure any newly added built-in profiles are present without overwriting custom ones
-      SiteProfileEntity.DEFAULT_PROFILES.forEach { profile ->
-        if (siteProfileDao.getById(profile.id) == null) {
-          siteProfileDao.upsert(profile)
-        }
-      }
-    }
+    // Keep built-in site profiles synced with latest recommended order/badges without touching custom ones
+    siteProfileDao.upsertAll(SiteProfileEntity.DEFAULT_PROFILES)
   }
 
   suspend fun selectSiteProfile(profile: SiteProfileEntity) {

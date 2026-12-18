@@ -42,6 +42,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
@@ -138,6 +139,48 @@ fun CinemaRemoteImage(
 }
 
 @Composable
+fun CinemaRemoteIconButton(
+  icon: ImageVector,
+  contentDescription: String?,
+  onClick: () -> Unit,
+  modifier: Modifier = Modifier,
+  iconTint: Color = TheaterSnow,
+  containerColor: Color = ObsidianVoid.copy(alpha = 0.78f),
+  iconSize: Dp = 20.dp,
+) {
+  val interactionSource = remember { MutableInteractionSource() }
+  val isFocused by interactionSource.collectIsFocusedAsState()
+  val scale by
+    animateFloatAsState(
+      targetValue = if (isFocused) 1.12f else 1f,
+      animationSpec = spring(stiffness = Spring.StiffnessMediumLow),
+      label = "remote_icon_scale",
+    )
+
+  Surface(
+    onClick = onClick,
+    interactionSource = interactionSource,
+    shape = CircleShape,
+    color = if (isFocused) CinemaCrimson else containerColor,
+    border =
+      BorderStroke(
+        width = if (isFocused) 2.dp else 1.dp,
+        color = if (isFocused) FocusRingWhite else Color.White.copy(alpha = 0.16f),
+      ),
+    modifier = modifier.size(48.dp).scale(scale),
+  ) {
+    Box(contentAlignment = Alignment.Center, modifier = Modifier.fillMaxSize()) {
+      Icon(
+        imageVector = icon,
+        contentDescription = contentDescription,
+        tint = if (isFocused) TheaterSnow else iconTint,
+        modifier = Modifier.size(iconSize),
+      )
+    }
+  }
+}
+
+@Composable
 fun CinemaPosterCard(
   movie: MovieItem,
   onClick: () -> Unit,
@@ -147,8 +190,10 @@ fun CinemaPosterCard(
 ) {
   val interactionSource = remember { MutableInteractionSource() }
   val isFocused by interactionSource.collectIsFocusedAsState()
-  if (isFocused && onFocused != null) {
-    onFocused()
+  LaunchedEffect(isFocused) {
+    if (isFocused) {
+      onFocused?.invoke()
+    }
   }
 
   val scale by
@@ -159,7 +204,7 @@ fun CinemaPosterCard(
     )
   val borderWidth by
     animateDpAsState(
-      targetValue = if (isFocused) 2.5.dp else 1.dp,
+      targetValue = if (isFocused) 3.dp else 1.dp,
       label = "poster_border",
     )
   val borderColor by
@@ -168,124 +213,128 @@ fun CinemaPosterCard(
       label = "poster_border_color",
     )
 
-  Column(
+  // Single focus target via Surface(onClick = ...) so TV D-Pad moves 1-to-1 and OK activates immediately
+  Surface(
+    onClick = onClick,
+    interactionSource = interactionSource,
+    shape = RoundedCornerShape(14.dp),
+    color = Color.Transparent,
     modifier =
       modifier
         .width(cardWidth)
         .zIndex(if (isFocused) 4f else 0f)
         .scale(scale)
-        .clip(RoundedCornerShape(14.dp))
-        .clickable(interactionSource = interactionSource, indication = null, onClick = onClick)
-        .focusable(interactionSource = interactionSource)
-        .testTag("movie_card_${movie.url.hashCode()}")
+        .testTag("movie_card_${movie.url.hashCode()}"),
   ) {
-    Box(
-      modifier =
-        Modifier.fillMaxWidth()
-          .aspectRatio(2f / 3f)
-          .shadow(
-            elevation = if (isFocused) 20.dp else 4.dp,
-            shape = RoundedCornerShape(14.dp),
-            ambientColor = if (isFocused) CinemaCrimson else Color.Black,
-            spotColor = if (isFocused) CinemaCrimson else Color.Black,
-          )
-          .clip(RoundedCornerShape(14.dp))
-          .background(ObsidianCard)
-          .border(borderWidth, borderColor, RoundedCornerShape(14.dp))
-    ) {
-      CinemaRemoteImage(
-        url = movie.thumbnailUrl,
-        contentDescription = movie.title,
-        modifier = Modifier.fillMaxSize(),
-        referer = movie.url,
-      )
-
-      // Top badges row: Quality & Episode
-      Row(
-        modifier = Modifier.fillMaxWidth().padding(8.dp),
-        horizontalArrangement = Arrangement.SpaceBetween,
-        verticalAlignment = Alignment.Top,
-      ) {
-        if (movie.quality.isNotBlank()) {
-          CinemaBadge(
-            text = movie.quality,
-            containerColor =
-              if (movie.quality == "4K") ProjectorGold else CinemaCrimson.copy(alpha = 0.92f),
-            contentColor = if (movie.quality == "4K") ObsidianVoid else TheaterSnow,
-          )
-        }
-        if (movie.episodeBadge.isNotBlank()) {
-          CinemaBadge(
-            text = movie.episodeBadge,
-            containerColor = ObsidianVoid.copy(alpha = 0.85f),
-            contentColor = TheaterSnow,
-          )
-        }
-      }
-
-      // Bottom scrim + audio track badge
+    Column(modifier = Modifier.fillMaxWidth()) {
       Box(
         modifier =
           Modifier.fillMaxWidth()
-            .align(Alignment.BottomCenter)
-            .background(
-              Brush.verticalGradient(
-                listOf(Color.Transparent, ObsidianVoid.copy(alpha = 0.92f))
-              )
+            .aspectRatio(2f / 3f)
+            .shadow(
+              elevation = if (isFocused) 20.dp else 4.dp,
+              shape = RoundedCornerShape(14.dp),
+              ambientColor = if (isFocused) CinemaCrimson else Color.Black,
+              spotColor = if (isFocused) CinemaCrimson else Color.Black,
             )
-            .padding(horizontal = 8.dp, vertical = 8.dp)
+            .clip(RoundedCornerShape(14.dp))
+            .background(ObsidianCard)
+            .border(borderWidth, borderColor, RoundedCornerShape(14.dp))
       ) {
+        CinemaRemoteImage(
+          url = movie.thumbnailUrl,
+          contentDescription = movie.title,
+          modifier = Modifier.fillMaxSize(),
+          referer = movie.url,
+        )
+
+        // Top badges row: Quality & Episode
         Row(
-          modifier = Modifier.fillMaxWidth(),
+          modifier = Modifier.fillMaxWidth().padding(8.dp),
           horizontalArrangement = Arrangement.SpaceBetween,
-          verticalAlignment = Alignment.CenterVertically,
+          verticalAlignment = Alignment.Top,
         ) {
-          if (movie.audioLabel.isNotBlank()) {
-            val isDub = movie.audioLabel.contains("พากย์ไทย")
+          if (movie.quality.isNotBlank()) {
             CinemaBadge(
-              text = movie.audioLabel,
+              text = movie.quality,
               containerColor =
-                if (isDub) ProjectorGold.copy(alpha = 0.92f)
-                else SapphireAccent.copy(alpha = 0.92f),
-              contentColor = ObsidianVoid,
-            )
-          } else if (movie.year.isNotBlank()) {
-            Text(
-              text = movie.year,
-              style = MaterialTheme.typography.labelSmall,
-              color = TheaterSnow.copy(alpha = 0.85f),
+                if (movie.quality == "4K") ProjectorGold else CinemaCrimson.copy(alpha = 0.92f),
+              contentColor = if (movie.quality == "4K") ObsidianVoid else TheaterSnow,
             )
           }
-          if (movie.rating.isNotBlank()) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-              Icon(
-                imageVector = Icons.Rounded.Star,
-                contentDescription = null,
-                tint = ProjectorGold,
-                modifier = Modifier.size(13.dp),
+          if (movie.episodeBadge.isNotBlank()) {
+            CinemaBadge(
+              text = movie.episodeBadge,
+              containerColor = ObsidianVoid.copy(alpha = 0.85f),
+              contentColor = TheaterSnow,
+            )
+          }
+        }
+
+        // Bottom scrim + audio track badge
+        Box(
+          modifier =
+            Modifier.fillMaxWidth()
+              .align(Alignment.BottomCenter)
+              .background(
+                Brush.verticalGradient(
+                  listOf(Color.Transparent, ObsidianVoid.copy(alpha = 0.92f))
+                )
               )
-              Spacer(modifier = Modifier.width(2.dp))
+              .padding(horizontal = 8.dp, vertical = 8.dp)
+        ) {
+          Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+          ) {
+            if (movie.audioLabel.isNotBlank()) {
+              val isDub = movie.audioLabel.contains("พากย์ไทย")
+              CinemaBadge(
+                text = movie.audioLabel,
+                containerColor =
+                  if (isDub) ProjectorGold.copy(alpha = 0.92f)
+                  else SapphireAccent.copy(alpha = 0.92f),
+                contentColor = ObsidianVoid,
+              )
+            } else if (movie.year.isNotBlank()) {
               Text(
-                text = movie.rating,
+                text = movie.year,
                 style = MaterialTheme.typography.labelSmall,
-                color = TheaterSnow,
-                fontWeight = FontWeight.Bold,
+                color = TheaterSnow.copy(alpha = 0.85f),
               )
+            }
+            if (movie.rating.isNotBlank()) {
+              Row(verticalAlignment = Alignment.CenterVertically) {
+                Icon(
+                  imageVector = Icons.Rounded.Star,
+                  contentDescription = null,
+                  tint = ProjectorGold,
+                  modifier = Modifier.size(13.dp),
+                )
+                Spacer(modifier = Modifier.width(2.dp))
+                Text(
+                  text = movie.rating,
+                  style = MaterialTheme.typography.labelSmall,
+                  color = TheaterSnow,
+                  fontWeight = FontWeight.Bold,
+                )
+              }
             }
           }
         }
       }
-    }
 
-    Spacer(modifier = Modifier.height(8.dp))
-    Text(
-      text = movie.title,
-      style = MaterialTheme.typography.titleSmall,
-      color = if (isFocused) FocusRingWhite else MaterialTheme.colorScheme.onSurface,
-      maxLines = 2,
-      overflow = TextOverflow.Ellipsis,
-      modifier = Modifier.padding(horizontal = 2.dp),
-    )
+      Spacer(modifier = Modifier.height(8.dp))
+      Text(
+        text = movie.title,
+        style = MaterialTheme.typography.titleSmall,
+        color = if (isFocused) FocusRingWhite else MaterialTheme.colorScheme.onSurface,
+        maxLines = 2,
+        overflow = TextOverflow.Ellipsis,
+        modifier = Modifier.padding(horizontal = 2.dp),
+      )
+    }
   }
 }
 
@@ -306,137 +355,132 @@ fun ContinueWatchingCard(
       label = "cw_scale",
     )
 
-  Surface(
-    onClick = onResume,
-    interactionSource = interactionSource,
-    shape = RoundedCornerShape(16.dp),
-    color = ObsidianCard,
-    border =
-      BorderStroke(
-        width = if (isFocused) 2.5.dp else 1.dp,
-        color = if (isFocused) FocusRingWhite else Color.White.copy(alpha = 0.1f),
-      ),
+  // Keep remove button as a sibling overlay so D-Pad focus never traps inside nested clickables
+  Box(
     modifier =
       modifier
         .width(cardWidth)
         .zIndex(if (isFocused) 3f else 0f)
         .scale(scale)
-        .testTag("continue_card_${entry.movieUrl.hashCode()}"),
   ) {
-    Column {
-      Box(modifier = Modifier.fillMaxWidth().aspectRatio(16f / 9f)) {
-        CinemaRemoteImage(
-          url = entry.backdropUrl.ifBlank { entry.thumbnailUrl },
-          contentDescription = entry.title,
-          modifier = Modifier.fillMaxSize(),
-          referer = entry.movieUrl,
-        )
-        Box(
-          modifier =
-            Modifier.fillMaxSize()
-              .background(
-                Brush.verticalGradient(
-                  listOf(Color.Black.copy(alpha = 0.2f), Color.Black.copy(alpha = 0.78f))
+    Surface(
+      onClick = onResume,
+      interactionSource = interactionSource,
+      shape = RoundedCornerShape(16.dp),
+      color = ObsidianCard,
+      border =
+        BorderStroke(
+          width = if (isFocused) 3.dp else 1.dp,
+          color = if (isFocused) FocusRingWhite else Color.White.copy(alpha = 0.1f),
+        ),
+      modifier =
+        Modifier.fillMaxWidth()
+          .testTag("continue_card_${entry.movieUrl.hashCode()}"),
+    ) {
+      Column {
+        Box(modifier = Modifier.fillMaxWidth().aspectRatio(16f / 9f)) {
+          CinemaRemoteImage(
+            url = entry.backdropUrl.ifBlank { entry.thumbnailUrl },
+            contentDescription = entry.title,
+            modifier = Modifier.fillMaxSize(),
+            referer = entry.movieUrl,
+          )
+          Box(
+            modifier =
+              Modifier.fillMaxSize()
+                .background(
+                  Brush.verticalGradient(
+                    listOf(Color.Black.copy(alpha = 0.2f), Color.Black.copy(alpha = 0.78f))
+                  )
                 )
-              )
-        )
-
-        // Center Play badge
-        Box(
-          modifier =
-            Modifier.align(Alignment.Center)
-              .size(48.dp)
-              .clip(CircleShape)
-              .background(
-                if (isFocused) CinemaCrimson else ObsidianVoid.copy(alpha = 0.72f)
-              )
-              .border(1.5.dp, FocusRingWhite.copy(alpha = 0.85f), CircleShape),
-          contentAlignment = Alignment.Center,
-        ) {
-          Icon(
-            imageVector = Icons.Rounded.PlayArrow,
-            contentDescription = stringResource(R.string.hero_resume_now),
-            tint = TheaterSnow,
-            modifier = Modifier.size(28.dp),
           )
-        }
 
-        // Top-left track badge
-        Row(
-          modifier = Modifier.align(Alignment.TopStart).padding(8.dp),
-          horizontalArrangement = Arrangement.spacedBy(6.dp),
-        ) {
-          CinemaBadge(
-            text = entry.resolvedAudioTrack.shortBadge,
-            containerColor =
-              if (entry.resolvedAudioTrack == AudioTrack.THAI_DUB) ProjectorGold else SapphireAccent,
-            contentColor = ObsidianVoid,
-          )
-          if (entry.episodeLabel.isNotBlank() && entry.episodeLabel != "เต็มเรื่อง") {
-            CinemaBadge(
-              text = entry.episodeLabel,
-              containerColor = ObsidianVoid.copy(alpha = 0.85f),
-              contentColor = TheaterSnow,
+          // Center Play badge
+          Box(
+            modifier =
+              Modifier.align(Alignment.Center)
+                .size(48.dp)
+                .clip(CircleShape)
+                .background(
+                  if (isFocused) CinemaCrimson else ObsidianVoid.copy(alpha = 0.72f)
+                )
+                .border(1.5.dp, FocusRingWhite.copy(alpha = 0.85f), CircleShape),
+            contentAlignment = Alignment.Center,
+          ) {
+            Icon(
+              imageVector = Icons.Rounded.PlayArrow,
+              contentDescription = stringResource(R.string.hero_resume_now),
+              tint = TheaterSnow,
+              modifier = Modifier.size(28.dp),
             )
           }
-        }
 
-        if (onRemove != null) {
-          IconButton(
-            onClick = onRemove,
-            modifier =
-              Modifier.align(Alignment.TopEnd)
-                .testTag("remove_history_${entry.movieUrl.hashCode()}"),
+          // Top-left track badge
+          Row(
+            modifier = Modifier.align(Alignment.TopStart).padding(8.dp),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
           ) {
-            Box(
-              modifier =
-                Modifier.size(28.dp)
-                  .clip(CircleShape)
-                  .background(ObsidianVoid.copy(alpha = 0.75f)),
-              contentAlignment = Alignment.Center,
-            ) {
-              Icon(
-                imageVector = Icons.Rounded.Close,
-                contentDescription = stringResource(R.string.history_remove_item),
-                tint = TheaterSnow,
-                modifier = Modifier.size(16.dp),
+            CinemaBadge(
+              text = entry.resolvedAudioTrack.shortBadge,
+              containerColor =
+                if (entry.resolvedAudioTrack == AudioTrack.THAI_DUB) ProjectorGold else SapphireAccent,
+              contentColor = ObsidianVoid,
+            )
+            if (entry.episodeLabel.isNotBlank() && entry.episodeLabel != "เต็มเรื่อง") {
+              CinemaBadge(
+                text = entry.episodeLabel,
+                containerColor = ObsidianVoid.copy(alpha = 0.85f),
+                contentColor = TheaterSnow,
               )
             }
           }
+
+          // Progress bar at bottom of thumbnail
+          LinearProgressIndicator(
+            progress = { entry.progressFraction.coerceAtLeast(0.04f) },
+            modifier = Modifier.fillMaxWidth().height(4.dp).align(Alignment.BottomCenter),
+            color = CinemaCrimson,
+            trackColor = Color.White.copy(alpha = 0.25f),
+          )
         }
 
-        // Progress bar at bottom of thumbnail
-        LinearProgressIndicator(
-          progress = { entry.progressFraction.coerceAtLeast(0.04f) },
-          modifier = Modifier.fillMaxWidth().height(4.dp).align(Alignment.BottomCenter),
-          color = CinemaCrimson,
-          trackColor = Color.White.copy(alpha = 0.25f),
-        )
+        Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)) {
+          Text(
+            text = entry.title,
+            style = MaterialTheme.typography.titleSmall,
+            color = TheaterSnow,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+          )
+          Spacer(modifier = Modifier.height(2.dp))
+          val subText =
+            if (entry.remainingMinutes > 0) {
+              "เหลืออีก ${entry.remainingMinutes} นาที • ${entry.resolvedAudioTrack.displayName}"
+            } else {
+              "${entry.episodeLabel} • ${entry.resolvedAudioTrack.displayName}"
+            }
+          Text(
+            text = subText,
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+          )
+        }
       }
+    }
 
-      Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)) {
-        Text(
-          text = entry.title,
-          style = MaterialTheme.typography.titleSmall,
-          color = TheaterSnow,
-          maxLines = 1,
-          overflow = TextOverflow.Ellipsis,
-        )
-        Spacer(modifier = Modifier.height(2.dp))
-        val subText =
-          if (entry.remainingMinutes > 0) {
-            "เหลืออีก ${entry.remainingMinutes} นาที • ${entry.resolvedAudioTrack.displayName}"
-          } else {
-            "${entry.episodeLabel} • ${entry.resolvedAudioTrack.displayName}"
-          }
-        Text(
-          text = subText,
-          style = MaterialTheme.typography.bodySmall,
-          color = MaterialTheme.colorScheme.onSurfaceVariant,
-          maxLines = 1,
-          overflow = TextOverflow.Ellipsis,
-        )
-      }
+    if (onRemove != null) {
+      CinemaRemoteIconButton(
+        icon = Icons.Rounded.Close,
+        contentDescription = stringResource(R.string.history_remove_item),
+        onClick = onRemove,
+        iconSize = 18.dp,
+        modifier =
+          Modifier.align(Alignment.TopEnd)
+            .padding(6.dp)
+            .testTag("remove_history_${entry.movieUrl.hashCode()}"),
+      )
     }
   }
 }

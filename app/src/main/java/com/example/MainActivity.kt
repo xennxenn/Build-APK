@@ -1,6 +1,7 @@
 package com.example
 
 import android.os.Bundle
+import android.view.KeyEvent as AndroidKeyEvent
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.BackHandler
@@ -76,6 +77,9 @@ import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
@@ -87,6 +91,7 @@ import androidx.lifecycle.viewmodel.compose.viewModel
 import com.example.data.local.SiteProfileEntity
 import com.example.data.model.SiteCategory
 import com.example.ui.components.CinemaBadge
+import com.example.ui.components.CinemaRemoteIconButton
 import com.example.ui.screens.CategoriesScreen
 import com.example.ui.screens.CinemaPlayerScreen
 import com.example.ui.screens.FavoritesScreen
@@ -275,6 +280,11 @@ fun DooTVApp(viewModel: CineBeamViewModel = viewModel()) {
         onSwitchSource = { source, keepPos -> viewModel.switchPlayerSource(source, keepPos) },
         onSaveProgress = { pos, dur -> viewModel.savePlaybackProgress(pos, dur) },
         onClose = { pos, dur -> viewModel.closePlayer(pos, dur) },
+        onOpenProfiles = { pos, dur ->
+          viewModel.closePlayer(pos, dur)
+          viewModel.closeDetail()
+          viewModel.selectTab(PrimaryTab.PROFILES)
+        },
       )
       return@BoxWithConstraints
     }
@@ -354,6 +364,20 @@ fun DooTVApp(viewModel: CineBeamViewModel = viewModel()) {
 
       ModalNavigationDrawer(
         drawerState = drawerState,
+        modifier =
+          Modifier.onPreviewKeyEvent { keyEvent ->
+            if (
+              keyEvent.type == KeyEventType.KeyDown &&
+                keyEvent.nativeKeyEvent.keyCode == AndroidKeyEvent.KEYCODE_MENU
+            ) {
+              scope.launch {
+                if (drawerState.isOpen) drawerState.close() else drawerState.open()
+              }
+              true
+            } else {
+              false
+            }
+          },
         drawerContent = {
           ModalDrawerSheet(
             drawerContainerColor = ObsidianSurface,
@@ -472,18 +496,15 @@ private fun CompactTopBar(
     ) {
       Row(
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(6.dp),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
       ) {
-        IconButton(
+        CinemaRemoteIconButton(
+          icon = Icons.Rounded.Menu,
+          contentDescription = stringResource(R.string.nav_categories),
+          containerColor = ObsidianCard,
           onClick = onOpenDrawer,
           modifier = Modifier.testTag("compact_menu_drawer_button"),
-        ) {
-          Icon(
-            imageVector = Icons.Rounded.Menu,
-            contentDescription = stringResource(R.string.nav_categories),
-            tint = TheaterSnow,
-          )
-        }
+        )
         Image(
           painter = painterResource(id = R.drawable.ic_cinebeam_mark),
           contentDescription = stringResource(R.string.app_name),
@@ -497,11 +518,18 @@ private fun CompactTopBar(
         )
       }
 
+      val pillInteraction = remember { MutableInteractionSource() }
+      val isPillFocused by pillInteraction.collectIsFocusedAsState()
       Surface(
         onClick = onOpenProfiles,
+        interactionSource = pillInteraction,
         shape = RoundedCornerShape(50),
         color = ObsidianCard,
-        border = BorderStroke(1.dp, Color.White.copy(alpha = 0.14f)),
+        border =
+          BorderStroke(
+            width = if (isPillFocused) 2.dp else 1.dp,
+            color = if (isPillFocused) FocusRingWhite else Color.White.copy(alpha = 0.14f),
+          ),
         modifier = Modifier.height(48.dp).testTag("compact_profile_pill"),
       ) {
         Row(

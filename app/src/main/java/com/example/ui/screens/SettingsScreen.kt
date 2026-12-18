@@ -2,7 +2,10 @@ package com.example.ui.screens
 
 import android.content.Intent
 import android.net.Uri
+import android.view.KeyEvent as AndroidKeyEvent
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsFocusedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
@@ -45,8 +48,14 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.FocusDirection
+import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
@@ -85,6 +94,7 @@ fun SettingsScreen(
   modifier: Modifier = Modifier,
 ) {
   val context = LocalContext.current
+  val focusManager = LocalFocusManager.current
   val horizontalPad = if (isWideLayout) 28.dp else 16.dp
   var selectedAudio by remember(settings.preferredAudioTrack) { mutableStateOf(settings.preferredAudioTrack) }
   var adBlockEnabled by remember(settings.adBlockEnabled) { mutableStateOf(settings.adBlockEnabled) }
@@ -206,7 +216,23 @@ fun SettingsScreen(
               unfocusedTextColor = TheaterSnow,
               cursorColor = CinemaCrimson,
             ),
-          modifier = Modifier.fillMaxWidth().testTag("settings_update_url_input"),
+          modifier =
+            Modifier.fillMaxWidth()
+              .onPreviewKeyEvent { keyEvent ->
+                if (keyEvent.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
+                when (keyEvent.nativeKeyEvent.keyCode) {
+                  AndroidKeyEvent.KEYCODE_DPAD_DOWN -> {
+                    focusManager.moveFocus(FocusDirection.Down)
+                    true
+                  }
+                  AndroidKeyEvent.KEYCODE_DPAD_UP -> {
+                    focusManager.moveFocus(FocusDirection.Up)
+                    true
+                  }
+                  else -> false
+                }
+              }
+              .testTag("settings_update_url_input"),
         )
 
         Row(
@@ -394,11 +420,27 @@ fun SettingsScreen(
       }
     }
 
-    // Ad Blocker Toggle
+    // Ad Blocker Toggle (Full row is single D-Pad focusable card so TV remote OK toggles cleanly)
     item {
-      SettingsCard(modifier = Modifier.widthIn(max = 780.dp)) {
+      val adRowInteraction = remember { MutableInteractionSource() }
+      val isAdRowFocused by adRowInteraction.collectIsFocusedAsState()
+      Surface(
+        onClick = {
+          adBlockEnabled = !adBlockEnabled
+          savedMessage = false
+        },
+        interactionSource = adRowInteraction,
+        shape = RoundedCornerShape(18.dp),
+        color = if (isAdRowFocused) ObsidianCard.copy(alpha = 0.95f) else ObsidianCard,
+        border =
+          BorderStroke(
+            width = if (isAdRowFocused) 2.5.dp else 1.dp,
+            color = if (isAdRowFocused) FocusRingWhite else Color.White.copy(alpha = 0.08f),
+          ),
+        modifier = Modifier.fillMaxWidth().widthIn(max = 780.dp).testTag("settings_adblock_switch"),
+      ) {
         Row(
-          modifier = Modifier.fillMaxWidth(),
+          modifier = Modifier.fillMaxWidth().padding(20.dp),
           horizontalArrangement = Arrangement.SpaceBetween,
           verticalAlignment = Alignment.CenterVertically,
         ) {
@@ -427,16 +469,13 @@ fun SettingsScreen(
           }
           Switch(
             checked = adBlockEnabled,
-            onCheckedChange = {
-              adBlockEnabled = it
-              savedMessage = false
-            },
+            onCheckedChange = null,
             colors =
               SwitchDefaults.colors(
                 checkedThumbColor = TheaterSnow,
                 checkedTrackColor = EmeraldLive,
               ),
-            modifier = Modifier.testTag("settings_adblock_switch"),
+            modifier = Modifier.focusProperties { canFocus = false },
           )
         }
       }

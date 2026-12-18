@@ -28,8 +28,9 @@ import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Language
 import androidx.compose.material.icons.rounded.Movie
+import android.view.KeyEvent as AndroidKeyEvent
+import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
@@ -44,7 +45,12 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.scale
+import androidx.compose.ui.focus.FocusDirection
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
@@ -55,6 +61,7 @@ import com.example.data.local.SiteProfileEntity
 import com.example.data.network.SafeUrlValidator
 import com.example.ui.components.CinemaActionButton
 import com.example.ui.components.CinemaBadge
+import com.example.ui.components.CinemaRemoteIconButton
 import com.example.ui.theme.CinemaCrimson
 import com.example.ui.theme.EmeraldLive
 import com.example.ui.theme.FocusRingWhite
@@ -77,10 +84,27 @@ fun SiteProfilesScreen(
   modifier: Modifier = Modifier,
 ) {
   val horizontalPad = if (isWideLayout) 28.dp else 16.dp
+  val focusManager = LocalFocusManager.current
   var newName by remember { mutableStateOf("") }
   var newUrl by remember { mutableStateOf("") }
   var newBadge by remember { mutableStateOf("") }
   var formError by remember { mutableStateOf<String?>(null) }
+
+  val dpadEscapeModifier =
+    Modifier.onPreviewKeyEvent { keyEvent ->
+      if (keyEvent.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
+      when (keyEvent.nativeKeyEvent.keyCode) {
+        AndroidKeyEvent.KEYCODE_DPAD_DOWN -> {
+          focusManager.moveFocus(FocusDirection.Down)
+          true
+        }
+        AndroidKeyEvent.KEYCODE_DPAD_UP -> {
+          focusManager.moveFocus(FocusDirection.Up)
+          true
+        }
+        else -> false
+      }
+    }
 
   LazyColumn(
     modifier = modifier.fillMaxSize().testTag("site_profiles_list"),
@@ -88,7 +112,7 @@ fun SiteProfilesScreen(
     verticalArrangement = Arrangement.spacedBy(18.dp),
   ) {
     item {
-      Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+      Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
         Row(
           horizontalArrangement = Arrangement.spacedBy(10.dp),
           verticalAlignment = Alignment.CenterVertically,
@@ -110,6 +134,30 @@ fun SiteProfilesScreen(
           style = MaterialTheme.typography.bodyMedium,
           color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
+        Surface(
+          shape = RoundedCornerShape(12.dp),
+          color = SapphireAccent.copy(alpha = 0.12f),
+          border = BorderStroke(1.dp, SapphireAccent.copy(alpha = 0.35f)),
+          modifier = Modifier.fillMaxWidth().widthIn(max = 780.dp),
+        ) {
+          Row(
+            modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+          ) {
+            Icon(
+              imageVector = Icons.Rounded.Info,
+              contentDescription = null,
+              tint = SapphireAccent,
+              modifier = Modifier.size(20.dp),
+            )
+            Text(
+              text = "แนะนำ: 037-HDDMovies และ IDNStart เล่นในแอปและ VLC ได้ทันที ส่วนบางเว็บ (เช่น SeriesDays / NungHD4K / 123-HD) มีระบบบล็อกไอพี/Cloudflare ทำให้ขึ้นอยู่กับเน็ตบ้านหรือมือถือที่ใช้",
+              style = MaterialTheme.typography.bodySmall,
+              color = TheaterSnow,
+            )
+          }
+        }
       }
     }
 
@@ -182,7 +230,7 @@ fun SiteProfilesScreen(
                 unfocusedTextColor = TheaterSnow,
                 cursorColor = CinemaCrimson,
               ),
-            modifier = Modifier.fillMaxWidth().testTag("profile_add_name_input"),
+            modifier = Modifier.fillMaxWidth().then(dpadEscapeModifier).testTag("profile_add_name_input"),
           )
 
           OutlinedTextField(
@@ -202,7 +250,7 @@ fun SiteProfilesScreen(
                 unfocusedTextColor = TheaterSnow,
                 cursorColor = CinemaCrimson,
               ),
-            modifier = Modifier.fillMaxWidth().testTag("profile_add_url_input"),
+            modifier = Modifier.fillMaxWidth().then(dpadEscapeModifier).testTag("profile_add_url_input"),
           )
 
           OutlinedTextField(
@@ -219,7 +267,7 @@ fun SiteProfilesScreen(
                 unfocusedTextColor = TheaterSnow,
                 cursorColor = CinemaCrimson,
               ),
-            modifier = Modifier.fillMaxWidth().testTag("profile_add_badge_input"),
+            modifier = Modifier.fillMaxWidth().then(dpadEscapeModifier).testTag("profile_add_badge_input"),
           )
 
           if (formError != null) {
@@ -279,97 +327,101 @@ private fun SiteProfileCard(
       label = "profile_card_scale",
     )
 
-  Surface(
-    onClick = onSelect,
-    interactionSource = interactionSource,
-    shape = RoundedCornerShape(16.dp),
-    color = if (isActive) CinemaCrimson.copy(alpha = 0.16f) else ObsidianCard,
-    border =
-      BorderStroke(
-        width = if (isFocused || isActive) 2.dp else 1.dp,
-        color =
-          when {
-            isFocused -> FocusRingWhite
-            isActive -> CinemaCrimson
-            else -> Color.White.copy(alpha = 0.1f)
-          },
-      ),
-    modifier = modifier.scale(scale).testTag("profile_card_${profile.id}"),
+  Row(
+    modifier = modifier,
+    horizontalArrangement = Arrangement.spacedBy(8.dp),
+    verticalAlignment = Alignment.CenterVertically,
   ) {
-    Row(
-      modifier = Modifier.fillMaxWidth().padding(16.dp),
-      horizontalArrangement = Arrangement.spacedBy(14.dp),
-      verticalAlignment = Alignment.CenterVertically,
+    Surface(
+      onClick = onSelect,
+      interactionSource = interactionSource,
+      shape = RoundedCornerShape(16.dp),
+      color = if (isActive) CinemaCrimson.copy(alpha = 0.16f) else ObsidianCard,
+      border =
+        BorderStroke(
+          width = if (isFocused || isActive) 2.5.dp else 1.dp,
+          color =
+            when {
+              isFocused -> FocusRingWhite
+              isActive -> CinemaCrimson
+              else -> Color.White.copy(alpha = 0.1f)
+            },
+        ),
+      modifier = Modifier.weight(1f).scale(scale).testTag("profile_card_${profile.id}"),
     ) {
-      Box(
-        modifier =
-          Modifier.size(48.dp)
-            .clip(CircleShape)
-            .background(
-              if (isActive) CinemaCrimson else SapphireAccent.copy(alpha = 0.2f)
-            ),
-        contentAlignment = Alignment.Center,
+      Row(
+        modifier = Modifier.fillMaxWidth().padding(16.dp),
+        horizontalArrangement = Arrangement.spacedBy(14.dp),
+        verticalAlignment = Alignment.CenterVertically,
       ) {
-        Icon(
-          imageVector = if (isActive) Icons.Rounded.CheckCircle else Icons.Rounded.Movie,
-          contentDescription = null,
-          tint = if (isActive) TheaterSnow else SapphireAccent,
-          modifier = Modifier.size(26.dp),
-        )
-      }
-
-      Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-        Row(
-          horizontalArrangement = Arrangement.spacedBy(8.dp),
-          verticalAlignment = Alignment.CenterVertically,
+        Box(
+          modifier =
+            Modifier.size(48.dp)
+              .clip(CircleShape)
+              .background(
+                if (isActive) CinemaCrimson else SapphireAccent.copy(alpha = 0.2f)
+              ),
+          contentAlignment = Alignment.Center,
         ) {
+          Icon(
+            imageVector = if (isActive) Icons.Rounded.CheckCircle else Icons.Rounded.Movie,
+            contentDescription = null,
+            tint = if (isActive) TheaterSnow else SapphireAccent,
+            modifier = Modifier.size(26.dp),
+          )
+        }
+
+        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+          Row(
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+          ) {
+            Text(
+              text = profile.name,
+              style = MaterialTheme.typography.titleMedium,
+              color = TheaterSnow,
+              fontWeight = FontWeight.Bold,
+              maxLines = 1,
+              overflow = TextOverflow.Ellipsis,
+              modifier = Modifier.weight(1f, fill = false),
+            )
+            if (isActive) {
+              CinemaBadge(
+                text = stringResource(R.string.profiles_active_badge),
+                containerColor = EmeraldLive,
+                contentColor = ObsidianVoid,
+              )
+            }
+          }
+
           Text(
-            text = profile.name,
-            style = MaterialTheme.typography.titleMedium,
-            color = TheaterSnow,
-            fontWeight = FontWeight.Bold,
+            text = profile.baseUrl.removePrefix("https://").trimEnd('/'),
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.weight(1f, fill = false),
           )
-          if (isActive) {
+
+          if (profile.badgeLabel.isNotBlank()) {
             CinemaBadge(
-              text = stringResource(R.string.profiles_active_badge),
-              containerColor = EmeraldLive,
-              contentColor = ObsidianVoid,
+              text = profile.badgeLabel,
+              containerColor = ProjectorGold.copy(alpha = 0.18f),
+              contentColor = ProjectorGold,
             )
           }
         }
-
-        Text(
-          text = profile.baseUrl.removePrefix("https://").trimEnd('/'),
-          style = MaterialTheme.typography.bodySmall,
-          color = MaterialTheme.colorScheme.onSurfaceVariant,
-          maxLines = 1,
-          overflow = TextOverflow.Ellipsis,
-        )
-
-        if (profile.badgeLabel.isNotBlank()) {
-          CinemaBadge(
-            text = profile.badgeLabel,
-            containerColor = ProjectorGold.copy(alpha = 0.18f),
-            contentColor = ProjectorGold,
-          )
-        }
       }
+    }
 
-      if (onDelete != null) {
-        IconButton(
-          onClick = onDelete,
-          modifier = Modifier.testTag("profile_delete_${profile.id}"),
-        ) {
-          Icon(
-            imageVector = Icons.Rounded.DeleteOutline,
-            contentDescription = "ลบโปรไฟล์",
-            tint = MaterialTheme.colorScheme.onSurfaceVariant,
-          )
-        }
-      }
+    if (onDelete != null) {
+      CinemaRemoteIconButton(
+        icon = Icons.Rounded.DeleteOutline,
+        contentDescription = "ลบโปรไฟล์",
+        iconTint = TheaterSnow,
+        containerColor = ObsidianCard,
+        onClick = onDelete,
+        modifier = Modifier.testTag("profile_delete_${profile.id}"),
+      )
     }
   }
 }

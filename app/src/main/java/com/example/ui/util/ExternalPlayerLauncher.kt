@@ -2,16 +2,18 @@ package com.example.ui.util
 
 import android.content.Context
 import android.content.Intent
-import android.content.pm.PackageManager
 import android.net.Uri
 import android.widget.Toast
 import com.example.data.local.ExternalPlayerPreference
+import com.example.data.network.LocalStreamProxy
 import com.example.data.network.SafeUrlValidator
+import okhttp3.OkHttpClient
 
 /**
  * Policy-compliant launcher for external Android video players (VLC, MX Player, Kodi, Nova, etc.)
  * and system browser fallback.
- * Always validates URLs through SafeUrlValidator before constructing external Intents.
+ * Validates upstream URLs via SafeUrlValidator and routes direct streams through LocalStreamProxy
+ * so external players like VLC (which ignore custom Intent headers) play protected streams cleanly.
  */
 object ExternalPlayerLauncher {
   private const val PKG_VLC = "org.videolan.vlc"
@@ -20,6 +22,7 @@ object ExternalPlayerLauncher {
 
   fun launchPreferredPlayer(
     context: Context,
+    okHttpClient: OkHttpClient,
     preference: ExternalPlayerPreference,
     streamUrl: String,
     title: String,
@@ -27,24 +30,26 @@ object ExternalPlayerLauncher {
     isHls: Boolean,
   ): Boolean {
     return when (preference) {
-      ExternalPlayerPreference.VLC -> openInVlc(context, streamUrl, title, headers, isHls)
-      ExternalPlayerPreference.MX_PLAYER -> openInMxPlayer(context, streamUrl, title, headers, isHls)
+      ExternalPlayerPreference.VLC -> openInVlc(context, okHttpClient, streamUrl, title, headers, isHls)
+      ExternalPlayerPreference.MX_PLAYER -> openInMxPlayer(context, okHttpClient, streamUrl, title, headers, isHls)
       ExternalPlayerPreference.ASK_CHOOSER,
-      ExternalPlayerPreference.INTERNAL_EXO -> openWithChooser(context, streamUrl, title, headers, isHls)
+      ExternalPlayerPreference.INTERNAL_EXO -> openWithChooser(context, okHttpClient, streamUrl, title, headers, isHls)
     }
   }
 
   fun openInVlc(
     context: Context,
+    okHttpClient: OkHttpClient,
     streamUrl: String,
     title: String,
     headers: Map<String, String>,
     isHls: Boolean,
   ): Boolean {
     if (!isValidStreamUrl(streamUrl)) return false
+    val playableUrl = resolveProxiedStreamUrl(okHttpClient, streamUrl, headers, isHls)
     if (isPackageInstalled(context, PKG_VLC)) {
       val intent =
-        buildVideoIntent(streamUrl, title, headers, isHls).apply {
+        buildVideoIntent(playableUrl, title, headers).apply {
           setPackage(PKG_VLC)
           putExtra("from_start", false)
         }
@@ -55,17 +60,19 @@ object ExternalPlayerLauncher {
       "ไม่พบแอป VLC ในเครื่อง กำลังเปิดตัวเลือกแอปเล่นวิดีโออื่น…",
       Toast.LENGTH_SHORT,
     ).show()
-    return openWithChooser(context, streamUrl, title, headers, isHls)
+    return openWithChooser(context, okHttpClient, streamUrl, title, headers, isHls)
   }
 
   fun openInMxPlayer(
     context: Context,
+    okHttpClient: OkHttpClient,
     streamUrl: String,
     title: String,
     headers: Map<String, String>,
     isHls: Boolean,
   ): Boolean {
     if (!isValidStreamUrl(streamUrl)) return false
+    val playableUrl = resolveProxiedStreamUrl(okHttpClient, streamUrl, headers, isHls)
     val mxPkg =
       when {
         isPackageInstalled(context, PKG_MX_PRO) -> PKG_MX_PRO
@@ -74,7 +81,7 @@ object ExternalPlayerLauncher {
       }
     if (mxPkg != null) {
       val intent =
-        buildVideoIntent(streamUrl, title, headers, isHls).apply {
+        buildVideoIntent(playableUrl, title, headers).apply {
           setPackage(mxPkg)
         }
       return startSafely(context, intent)
@@ -84,22 +91,24 @@ object ExternalPlayerLauncher {
       "ไม่พบแอป MX Player ในเครื่อง กำลังเปิดตัวเลือกแอปเล่นวิดีโออื่น…",
       Toast.LENGTH_SHORT,
     ).show()
-    return openWithChooser(context, streamUrl, title, headers, isHls)
+    return openWithChooser(context, okHttpClient, streamUrl, title, headers, isHls)
   }
 
   fun openWithChooser(
     context: Context,
+    okHttpClient: OkHttpClient,
     streamUrl: String,
     title: String,
     headers: Map<String, String>,
     isHls: Boolean,
   ): Boolean {
     if (!isValidStreamUrl(streamUrl)) return false
-    val videoIntent = buildVideoIntent(streamUrl, title, headers, isHls)
+    val playableUrl = resolveProxiedStreamUrl(okHttpClient, streamUrl, headers, isHls)
+    val videoIntent = buildVideoIntent(playableUrl, title, headers)
     val chooser = Intent.createChooser(videoIntent, "เลือกแอปเล่นวิดีโอ (VLC / MX Player / อื่นๆ)")
     if (startSafely(context, chooser)) return true
 
-    // Fallback: open URL with generic ACTION_VIEW if no dedicated video/* player is installed
+    // Fallback: open original validated URL in browser if no dedicated video/* player is installed
     return openInBrowser(context, streamUrl)
   }
 
@@ -117,23 +126,34 @@ object ExternalPlayerLauncher {
       (url.startsWith("https://", ignoreCase = true) || url.startsWith("http://", ignoreCase = true))
   }
 
-  private fun buildVideoIntent(
-    streamUrl: String,
-    title: String,
+  private fun resolveProxiedStreamUrl(
+    okHttpClient: OkHttpClient,
+    upstreamUrl: String,
     headers: Map<String, String>,
     isHls: Boolean,
+  ): String {
+    return LocalStreamProxy.createProxyUrl(
+      client = okHttpClient,
+      upstreamUrl = upstreamUrl,
+      headers = headers,
+      isHls = isHls,
+    ) ?: upstreamUrl
+  }
+
+  private fun buildVideoIntent(
+    playableUrl: String,
+    title: String,
+    headers: Map<String, String>,
   ): Intent {
-    val mimeType = if (isHls) "application/x-mpegURL" else "video/*"
     return Intent(Intent.ACTION_VIEW).apply {
-      setDataAndType(Uri.parse(streamUrl), mimeType)
+      setDataAndType(Uri.parse(playableUrl), "video/*")
       putExtra("title", title)
-      putExtra("secure_uri", true)
-      if (headers.isNotEmpty()) {
+      if (headers.isNotEmpty() && !playableUrl.startsWith("http://127.0.0.1:")) {
         val headerArray =
           headers.entries
             .flatMap { listOf(it.key, it.value) }
             .toTypedArray()
-        // Supported by MX Player, Nova, and many Android TV players
+        // Fallback header extras for MX Player / Nova when not routed via LocalStreamProxy
         putExtra("headers", headerArray)
         headers["User-Agent"]?.let { putExtra("user_agent", it) }
         headers["Referer"]?.let { putExtra("referer", it) }

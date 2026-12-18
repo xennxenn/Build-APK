@@ -104,6 +104,9 @@ object AdBlocker {
       "crisp.chat",
       "youtube.com/subscribe",
       "about:blank",
+      "wp-json/oembed",
+      "/api/face.php",
+      "face.php?",
     )
 
   private val videoStreamExtensions = listOf(".m3u8", ".mp4", ".mpd", ".mkv", ".webm")
@@ -126,9 +129,25 @@ object AdBlocker {
       return lower.contains("preroll") ||
         lower.contains("ad_video") ||
         lower.contains("/ads/") ||
+        lower.contains("/ad/") ||
+        lower.contains("/ad-playlists/") ||
+        lower.contains("ads.p2p") ||
+        lower.contains("/wp-content/uploads/") ||
         lower.contains("bumper") ||
         lower.contains("intro_ad") ||
-        lower.contains("ad-video")
+        lower.contains("ad-video") ||
+        lower.contains("sexygame") ||
+        lower.contains("ufabet") ||
+        lower.contains("pgslot") ||
+        lower.contains("hydra888") ||
+        lower.contains("lotto") ||
+        lower.contains("casino") ||
+        lower.contains("baccarat") ||
+        lower.contains("sagame") ||
+        lower.contains("gclub") ||
+        lower.contains("joker123") ||
+        lower.contains("bet365") ||
+        lower.contains("huay")
     }
     return blockedPathPatterns.any { lower.contains(it) }
   }

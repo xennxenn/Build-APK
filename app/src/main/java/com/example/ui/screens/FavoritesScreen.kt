@@ -36,6 +36,7 @@ import com.example.data.local.WatchHistoryEntity
 import com.example.data.model.MovieItem
 import com.example.ui.components.CinemaBadge
 import com.example.ui.components.CinemaPosterCard
+import com.example.ui.components.CinemaRemoteIconButton
 import com.example.ui.theme.CinemaCrimson
 import com.example.ui.theme.ObsidianVoid
 import com.example.ui.theme.TheaterSnow
@@ -115,25 +116,15 @@ fun FavoritesScreen(
               onClick = { onMovieClick(entry.toMovieItem()) },
               cardWidth = cardWidth,
             )
-            IconButton(
+            CinemaRemoteIconButton(
+              icon = Icons.Rounded.Favorite,
+              contentDescription = stringResource(R.string.detail_remove_favorite),
+              iconTint = CinemaCrimson,
+              containerColor = ObsidianVoid.copy(alpha = 0.8f),
+              iconSize = 18.dp,
               onClick = { onRemoveFavorite(entry.movieUrl) },
-              modifier = Modifier.testTag("unfavorite_${entry.movieUrl.hashCode()}"),
-            ) {
-              Box(
-                modifier =
-                  Modifier.size(30.dp)
-                    .clip(CircleShape)
-                    .background(ObsidianVoid.copy(alpha = 0.78f)),
-                contentAlignment = Alignment.Center,
-              ) {
-                Icon(
-                  imageVector = Icons.Rounded.Favorite,
-                  contentDescription = stringResource(R.string.detail_remove_favorite),
-                  tint = CinemaCrimson,
-                  modifier = Modifier.size(18.dp),
-                )
-              }
-            }
+              modifier = Modifier.padding(4.dp).testTag("unfavorite_${entry.movieUrl.hashCode()}"),
+            )
           }
         }
       }

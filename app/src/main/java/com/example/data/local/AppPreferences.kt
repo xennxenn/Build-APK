@@ -28,7 +28,7 @@ enum class ExternalPlayerPreference(val displayName: String) {
 }
 
 data class UserSettings(
-  val activeProfileId: String = "profile_123hdr",
+  val activeProfileId: String = "profile_037hdd",
   val baseUrl: String = SafeUrlValidator.DEFAULT_BASE_URL,
   val preferredAudioTrack: AudioTrack = AudioTrack.THAI_DUB,
   val adBlockEnabled: Boolean = true,
@@ -49,7 +49,7 @@ class AppPreferences(private val context: Context) {
   val settingsFlow: Flow<UserSettings> =
     context.cineBeamDataStore.data.map { prefs ->
       UserSettings(
-        activeProfileId = prefs[Keys.ACTIVE_PROFILE_ID] ?: "profile_123hdr",
+        activeProfileId = prefs[Keys.ACTIVE_PROFILE_ID] ?: "profile_037hdd",
         baseUrl = SafeUrlValidator.normalizeBaseUrl(prefs[Keys.BASE_URL] ?: SafeUrlValidator.DEFAULT_BASE_URL),
         preferredAudioTrack = AudioTrack.fromStorageKey(prefs[Keys.PREFERRED_AUDIO]),
         adBlockEnabled = prefs[Keys.AD_BLOCK_ENABLED] ?: true,

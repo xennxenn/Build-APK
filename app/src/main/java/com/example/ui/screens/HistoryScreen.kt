@@ -75,19 +75,23 @@ fun HistoryScreen(
         )
       },
       confirmButton = {
-        TextButton(
+        CinemaActionButton(
+          text = "ล้างประวัติ",
+          icon = Icons.Rounded.DeleteOutline,
+          primary = true,
           onClick = {
             showClearDialog = false
             onClearAll()
-          }
-        ) {
-          Text("ล้างประวัติ", color = CinemaCrimson)
-        }
+          },
+        )
       },
       dismissButton = {
-        TextButton(onClick = { showClearDialog = false }) {
-          Text("ยกเลิก", color = TheaterSnow)
-        }
+        CinemaActionButton(
+          text = "ยกเลิก",
+          icon = null,
+          primary = false,
+          onClick = { showClearDialog = false },
+        )
       },
     )
   }
