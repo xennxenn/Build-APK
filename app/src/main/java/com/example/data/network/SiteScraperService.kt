@@ -20,12 +20,15 @@ import kotlinx.coroutines.supervisorScope
 import kotlinx.coroutines.withContext
 import okhttp3.Cookie
 import okhttp3.CookieJar
+import okhttp3.FormBody
 import okhttp3.HttpUrl
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import org.json.JSONObject
 import org.jsoup.Jsoup
 import org.jsoup.nodes.Document
 import org.jsoup.nodes.Element
+import java.net.URI
 
 class SiteScraperService {
 
@@ -34,9 +37,12 @@ class SiteScraperService {
       "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 
     private val M3U8_OR_MP4_REGEX =
-      Regex("""https?:\\?/\\?/[^\s"'<>\\)]+?\.(?:m3u8|mp4)(?:\?[^\s"'<>\\)]*)?""", RegexOption.IGNORE_CASE)
+      Regex("""(?:https?:\\?/\\?/|//)[^\s"'<>\\)]+?\.(?:m3u8|mp4)(?:\?[^\s"'<>\\)]*)?""", RegexOption.IGNORE_CASE)
     private val QUOTED_SOURCE_REGEX =
-      Regex("""(?:file|src|source|url|hls|stream)\s*[:=]\s*["'](https?:\\?/\\?/[^"'\s]+)["']""", RegexOption.IGNORE_CASE)
+      Regex(
+        """(?:file|src|source|url|hls|stream|manifest|playlist|loadSource)\s*[:=(]\s*["']((?:https?:\\?/\\?/|//)[^"'\s]+)["']""",
+        RegexOption.IGNORE_CASE,
+      )
     private val ATOB_REGEX =
       Regex("""atob\(\s*["']([A-Za-z0-9+/=]{16,})["']\s*\)""")
     private val YEAR_REGEX = Regex("""\b(19\d{2}|20\d{2})\b""")
@@ -200,14 +206,15 @@ class SiteScraperService {
   ): CategoryPageResult =
     withContext(Dispatchers.IO) {
       val baseUrl = SafeUrlValidator.normalizeBaseUrl(rawBaseUrl)
+      val siteRoot = extractSiteRoot(baseUrl)
       val encoded = URLEncoder.encode(query.trim(), "UTF-8")
       val searchUrl =
         if (page <= 1) {
-          "${baseUrl}?s=$encoded"
+          "${siteRoot}?s=$encoded"
         } else {
-          "${baseUrl}page/$page/?s=$encoded"
+          "${siteRoot}page/$page/?s=$encoded"
         }
-      val html = fetchHtml(searchUrl, referer = baseUrl)
+      val html = fetchHtml(searchUrl, referer = siteRoot)
       val doc = Jsoup.parse(html, searchUrl)
       val items = extractMoviesFromContainer(doc.body(), searchUrl, "ผลการค้นหา")
       val hasNext = detectHasNextPage(doc, page)
@@ -218,6 +225,17 @@ class SiteScraperService {
         hasNextPage = hasNext && items.isNotEmpty(),
       )
     }
+
+  private fun extractSiteRoot(url: String): String {
+    return try {
+      val uri = URI(url)
+      val scheme = uri.scheme ?: "https"
+      val host = uri.host ?: return url
+      "$scheme://$host/"
+    } catch (_: Exception) {
+      url
+    }
+  }
 
   suspend fun fetchMovieDetail(movieUrl: String, fallbackItem: MovieItem? = null): MovieDetail =
     withContext(Dispatchers.IO) {
@@ -295,7 +313,7 @@ class SiteScraperService {
         title = cleanTitle(rawTitle),
         thumbnailUrl = thumbnail,
         backdropUrl = backdrop,
-        synopsis = synopsis.ifBlank { "รับชมภาพยนตร์และซีรีส์คุณภาพสูงแบบเรียลไทม์ผ่าน CineBeam TV" },
+        synopsis = synopsis.ifBlank { "รับชมภาพยนตร์และซีรีส์คุณภาพสูงแบบเรียลไทม์ผ่าน DooTV" },
         year = year,
         quality = quality,
         rating = rating,
@@ -345,13 +363,36 @@ class SiteScraperService {
       var currentReferer = source.refererUrl
       var deepestEmbedUrl = source.embedOrPageUrl
 
-      for (hop in 0 until 3) {
+      for (hop in 0 until 5) {
         if (!SafeUrlValidator.isSafeExternalUrl(currentUrl) || AdBlocker.isAdUrl(currentUrl)) break
-        val html =
-          runCatching { fetchHtml(currentUrl, referer = currentReferer) }.getOrNull() ?: break
+        val pageResp =
+          runCatching { fetchPageWithMeta(currentUrl, referer = currentReferer) }.getOrNull() ?: break
+        val finalUrl = pageResp.finalUrl
+        val contentType = pageResp.contentType.lowercase()
+        val html = pageResp.body
 
-        // 1. Direct .m3u8 / .mp4 scan in raw HTML/JS
-        val directUrl = scanHtmlForDirectStream(html, currentUrl)
+        // 0. If the endpoint itself returned an HLS playlist or direct video media, play natively in ExoPlayer!
+        val looksLikeHlsBody = html.trimStart().startsWith("#EXTM3U")
+        val looksLikeDirectContentType =
+          contentType.contains("mpegurl") ||
+            contentType.startsWith("video/") ||
+            contentType.contains("dash+xml")
+        if (looksLikeHlsBody || looksLikeDirectContentType) {
+          return@withContext ResolvedStream(
+            streamUrl = finalUrl,
+            isDirectMedia = true,
+            isHls = looksLikeHlsBody || contentType.contains("mpegurl") || AdBlocker.isHlsUrl(finalUrl),
+            headers =
+              mapOf(
+                "User-Agent" to DESKTOP_USER_AGENT,
+                "Referer" to currentReferer,
+              ),
+            sourceLabel = source.label,
+          )
+        }
+
+        // 1. Direct .m3u8 / .mp4 scan in raw HTML/JS (including packed JS & Base64)
+        val directUrl = scanHtmlForDirectStream(html, finalUrl)
         if (directUrl != null) {
           return@withContext ResolvedStream(
             streamUrl = directUrl,
@@ -360,17 +401,17 @@ class SiteScraperService {
             headers =
               mapOf(
                 "User-Agent" to DESKTOP_USER_AGENT,
-                "Referer" to currentUrl,
+                "Referer" to finalUrl,
               ),
             sourceLabel = source.label,
           )
         }
 
-        // 2. Look for <video><source src="..."> or next nested player <iframe>
-        val doc = Jsoup.parse(html, currentUrl)
+        // 2. Look for <video><source src="...">
+        val doc = Jsoup.parse(html, finalUrl)
         val videoSrc =
           doc.select("video source[src], video[src]")
-            .mapNotNull { SafeUrlValidator.resolveUrl(currentUrl, it.attr("src")) }
+            .mapNotNull { SafeUrlValidator.resolveUrl(finalUrl, it.attr("src")) }
             .firstOrNull { !AdBlocker.isAdUrl(it) }
         if (videoSrc != null) {
           return@withContext ResolvedStream(
@@ -380,40 +421,73 @@ class SiteScraperService {
             headers =
               mapOf(
                 "User-Agent" to DESKTOP_USER_AGENT,
-                "Referer" to currentUrl,
+                "Referer" to finalUrl,
               ),
             sourceLabel = source.label,
           )
         }
 
-        val nextIframe =
-          doc.select("iframe[src], iframe[data-src], iframe[data-lazy-src]")
-            .mapNotNull { iframe ->
-              val raw =
-                iframe.attr("src").ifBlank {
-                  iframe.attr("data-src").ifBlank { iframe.attr("data-lazy-src") }
-                }
-              SafeUrlValidator.resolveUrl(currentUrl, raw)
-            }
-            .firstOrNull { candidate ->
-              candidate != currentUrl &&
-                !AdBlocker.isAdUrl(candidate) &&
-                !candidate.contains("facebook.com", ignoreCase = true) &&
-                !candidate.contains("youtube.com/subscribe", ignoreCase = true)
-            }
+        // 3. Probe common Thai/Fembed JSON player API (/api/source/<id>) on embed hosts
+        val apiDirectStream = tryFetchEmbedApiSource(finalUrl, currentReferer)
+        if (apiDirectStream != null) {
+          return@withContext ResolvedStream(
+            streamUrl = apiDirectStream,
+            isDirectMedia = true,
+            isHls = AdBlocker.isHlsUrl(apiDirectStream),
+            headers =
+              mapOf(
+                "User-Agent" to DESKTOP_USER_AGENT,
+                "Referer" to finalUrl,
+              ),
+            sourceLabel = source.label,
+          )
+        }
 
-        if (nextIframe != null) {
+        // 4. Scan small same-host player config scripts (<script src="...">) for embedded .m3u8/.mp4
+        val scriptDirectStream = tryScanSameHostPlayerScripts(doc, finalUrl)
+        if (scriptDirectStream != null) {
+          return@withContext ResolvedStream(
+            streamUrl = scriptDirectStream,
+            isDirectMedia = true,
+            isHls = AdBlocker.isHlsUrl(scriptDirectStream),
+            headers =
+              mapOf(
+                "User-Agent" to DESKTOP_USER_AGENT,
+                "Referer" to finalUrl,
+              ),
+            sourceLabel = source.label,
+          )
+        }
+
+        // 5. Check DooPlay / WordPress AJAX player buttons (data-post + data-nume)
+        val ajaxEmbed = tryFetchDooPlayAjaxEmbed(doc, finalUrl)
+        if (ajaxEmbed != null && ajaxEmbed != finalUrl) {
+          deepestEmbedUrl = ajaxEmbed
+          currentReferer = finalUrl
+          currentUrl = ajaxEmbed
+          continue
+        }
+
+        val nextIframe = findBestVideoIframe(doc, finalUrl)
+        if (nextIframe != null && nextIframe != finalUrl) {
           deepestEmbedUrl = nextIframe
-          currentReferer = currentUrl
+          currentReferer = finalUrl
           currentUrl = nextIframe
         } else {
-          break
+          val scriptIframe = scanHtmlForEmbedIframeUrl(html, finalUrl)
+          if (scriptIframe != null && scriptIframe != finalUrl) {
+            deepestEmbedUrl = scriptIframe
+            currentReferer = finalUrl
+            currentUrl = scriptIframe
+          } else {
+            break
+          }
         }
       }
 
-      // Return deepest clean player embed URL so WebView Stream Sniffer can capture JS-loaded HLS
+      // Return deepest clean player embed URL
       ResolvedStream(
-        streamUrl = deepestEmbedUrl,
+        streamUrl = deepestEmbedUrl.substringBefore("#"),
         isDirectMedia = false,
         isHls = false,
         headers =
@@ -424,6 +498,144 @@ class SiteScraperService {
         sourceLabel = source.label,
       )
     }
+
+  private data class PageFetchMeta(
+    val finalUrl: String,
+    val contentType: String,
+    val body: String,
+  )
+
+  private fun fetchPageWithMeta(url: String, referer: String): PageFetchMeta {
+    if (!SafeUrlValidator.isSafeExternalUrl(url)) {
+      throw IOException("Blocked unsafe URL")
+    }
+    val request =
+      Request.Builder()
+        .url(url)
+        .header("User-Agent", DESKTOP_USER_AGENT)
+        .header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+        .header("Accept-Language", "th-TH,th;q=0.9,en-US;q=0.8,en;q=0.7")
+        .header("Referer", referer)
+        .build()
+
+    okHttpClient.newCall(request).execute().use { response ->
+      if (!response.isSuccessful) {
+        throw IOException("HTTP ${response.code} จากเว็บไซต์ปลายทาง")
+      }
+      val finalUrl = response.request.url.toString()
+      val contentType = response.header("Content-Type").orEmpty()
+      val isBinaryVideo = contentType.lowercase().startsWith("video/")
+      val bodyText = if (isBinaryVideo) "" else response.body?.string().orEmpty()
+      return PageFetchMeta(finalUrl = finalUrl, contentType = contentType, body = bodyText)
+    }
+  }
+
+  private fun tryFetchEmbedApiSource(embedUrl: String, referer: String): String? {
+    val match = Regex("""^(https://[^/]+)/(?:v|e|f|embed|play)/([A-Za-z0-9_-]{6,64})(?:[/?#].*)?$""", RegexOption.IGNORE_CASE)
+      .find(embedUrl) ?: return null
+    val origin = match.groupValues[1]
+    val videoId = match.groupValues[2]
+    val apiUrl = "$origin/api/source/$videoId"
+    if (!SafeUrlValidator.isSafeExternalUrl(apiUrl)) return null
+
+    return runCatching {
+      val body =
+        FormBody.Builder()
+          .add("r", referer)
+          .add("d", SafeUrlValidator.extractHost(embedUrl))
+          .build()
+      val req =
+        Request.Builder()
+          .url(apiUrl)
+          .post(body)
+          .header("User-Agent", DESKTOP_USER_AGENT)
+          .header("Referer", embedUrl)
+          .header("X-Requested-With", "XMLHttpRequest")
+          .build()
+      okHttpClient.newCall(req).execute().use { resp ->
+        if (!resp.isSuccessful) return@use null
+        val text = resp.body?.string().orEmpty()
+        if (text.isBlank()) return@use null
+        scanHtmlForDirectStream(text, embedUrl)
+      }
+    }.getOrNull()
+  }
+
+  private fun tryScanSameHostPlayerScripts(doc: Document, pageUrl: String): String? {
+    val pageHost = SafeUrlValidator.extractHost(pageUrl)
+    if (pageHost.isBlank()) return null
+    val candidateScripts =
+      doc.select("script[src]")
+        .mapNotNull { SafeUrlValidator.resolveUrl(pageUrl, it.attr("src")) }
+        .filter { url ->
+          val lower = url.lowercase()
+          SafeUrlValidator.extractHost(url) == pageHost &&
+            !AdBlocker.isAdUrl(url) &&
+            (lower.contains("player") || lower.contains("embed") || lower.contains("stream") || lower.contains("video") || lower.contains("play") || lower.contains("config")) &&
+            !lower.contains("jquery") &&
+            !lower.contains("bootstrap") &&
+            !lower.contains("wp-includes")
+        }
+        .distinct()
+        .take(2)
+
+    for (scriptUrl in candidateScripts) {
+      val scriptBody = runCatching { fetchHtml(scriptUrl, referer = pageUrl) }.getOrNull() ?: continue
+      if (scriptBody.length > 200_000) continue
+      val found = scanHtmlForDirectStream(scriptBody, pageUrl)
+      if (found != null) return found
+    }
+    return null
+  }
+
+  private fun tryFetchDooPlayAjaxEmbed(doc: Document, pageUrl: String): String? {
+    val option = doc.selectFirst("[data-post][data-nume], .dooplay_player_option[data-post]") ?: return null
+    val postId = option.attr("data-post").trim()
+    val nume = option.attr("data-nume").trim().ifBlank { "1" }
+    val type = option.attr("data-type").trim().ifBlank { "movie" }
+    if (postId.isBlank()) return null
+
+    val ajaxUrl = "${extractSiteRoot(pageUrl)}wp-admin/admin-ajax.php"
+    if (!SafeUrlValidator.isSafeExternalUrl(ajaxUrl)) return null
+
+    return runCatching {
+      val body =
+        FormBody.Builder()
+          .add("action", "doo_player_ajax")
+          .add("post", postId)
+          .add("nume", nume)
+          .add("type", type)
+          .build()
+      val request =
+        Request.Builder()
+          .url(ajaxUrl)
+          .post(body)
+          .header("User-Agent", DESKTOP_USER_AGENT)
+          .header("Referer", pageUrl)
+          .header("X-Requested-With", "XMLHttpRequest")
+          .build()
+      okHttpClient.newCall(request).execute().use { resp ->
+        if (!resp.isSuccessful) return@use null
+        val respText = resp.body?.string().orEmpty()
+        if (respText.startsWith("{")) {
+          val json = JSONObject(respText)
+          val rawEmbed = json.optString("embed_url").trim()
+          val iframeSrc =
+            if (rawEmbed.contains("<iframe", ignoreCase = true)) {
+              Jsoup.parse(rawEmbed).selectFirst("iframe")?.attr("src").orEmpty()
+            } else {
+              rawEmbed
+            }
+          SafeUrlValidator.resolveUrl(pageUrl, iframeSrc)
+            ?.takeIf { !AdBlocker.isAdUrl(it) && !AdBlocker.isCommentOrNonVideoUrl(it) }
+        } else {
+          Jsoup.parse(respText, pageUrl).selectFirst("iframe[src]")?.attr("src")
+            ?.let { SafeUrlValidator.resolveUrl(pageUrl, it) }
+            ?.takeIf { !AdBlocker.isAdUrl(it) && !AdBlocker.isCommentOrNonVideoUrl(it) }
+        }
+      }
+    }.getOrNull()
+  }
 
   private fun fetchHtml(url: String, referer: String): String {
     if (!SafeUrlValidator.isSafeExternalUrl(url)) {
@@ -622,6 +834,7 @@ class SiteScraperService {
     val sources = mutableListOf<VideoServerSource>()
     val seenUrls = mutableSetOf<String>()
     val defaultTrack = AudioTrack.detectFromText(pageTitle)
+    val cleanPageUrl = pageUrl.substringBefore("#")
 
     fun addSource(
       label: String,
@@ -630,8 +843,20 @@ class SiteScraperService {
       url: String,
       directUrl: String? = null,
     ) {
-      val resolved = SafeUrlValidator.resolveUrl(pageUrl, url) ?: return
-      if (AdBlocker.isAdUrl(resolved)) return
+      if (AdBlocker.isCommentOrNonVideoUrl(url)) return
+      val cleanedTarget = url.substringBefore("#").trim()
+      if (cleanedTarget.isBlank()) return
+      val resolved = SafeUrlValidator.resolveUrl(cleanPageUrl, cleanedTarget) ?: return
+      if (AdBlocker.isAdUrl(resolved) || AdBlocker.isCommentOrNonVideoUrl(resolved)) return
+      if (
+        resolved.contains("/category/") ||
+          resolved.contains("/tag/") ||
+          resolved.contains("/author/") ||
+          resolved.contains("wp-login") ||
+          resolved.contains("wp-comments")
+      ) {
+        return
+      }
       val dedupeKey = "${track.name}|$episodeLabel|$resolved"
       if (!seenUrls.add(dedupeKey)) return
       sources.add(
@@ -642,44 +867,99 @@ class SiteScraperService {
           episodeLabel = episodeLabel.ifBlank { "เต็มเรื่อง" },
           embedOrPageUrl = resolved,
           directStreamUrl = directUrl,
-          refererUrl = pageUrl,
+          refererUrl = cleanPageUrl,
         )
       )
     }
 
-    // 1. Direct <video><source> or raw m3u8/mp4 in scripts on the page
-    val directOnPage = scanHtmlForDirectStream(doc.html(), pageUrl)
+    // 1. Direct <video><source> or raw .m3u8/.mp4 in scripts on the page
+    val directOnPage = scanHtmlForDirectStream(doc.html(), cleanPageUrl)
     if (directOnPage != null) {
       addSource(
         label = "สตรีมหลัก (HD)",
         track = defaultTrack,
         episodeLabel = "เต็มเรื่อง",
-        url = pageUrl,
+        url = cleanPageUrl,
         directUrl = directOnPage,
       )
     }
 
-    // 2. Episode / Audio tabs / Server buttons (common Thai WP movie/series themes)
+    // 2. Prioritized embedded video player <iframe> elements (strictly excluding comments/social/ads)
+    val rankedIframes = extractRankedVideoIframes(doc, cleanPageUrl)
+    rankedIframes.forEachIndexed { idx, (iframe, resolved) ->
+      val trackHint =
+        AudioTrack.detectFromText(
+          "${iframe.attr("title")} ${iframe.attr("id")} ${iframe.className()} ${iframe.parent()?.text().orEmpty().take(80)} $pageTitle"
+        )
+      addSource(
+        label = "ตัวเล่นหลัก ${idx + 1}",
+        track = if (trackHint == AudioTrack.ORIGINAL) defaultTrack else trackHint,
+        episodeLabel = "เต็มเรื่อง",
+        url = resolved,
+      )
+    }
+
+    // 3. Script-embedded player URLs (e.g., player iframes injected by JS on the page)
+    val scriptEmbedUrl = scanHtmlForEmbedIframeUrl(doc.html(), cleanPageUrl)
+    if (scriptEmbedUrl != null) {
+      addSource(
+        label = "ตัวเล่นสตรีมหลัก",
+        track = defaultTrack,
+        episodeLabel = "เต็มเรื่อง",
+        url = scriptEmbedUrl,
+      )
+    }
+
+    // 4. Episode / Audio tabs / Server buttons (strictly excluding header, nav, footer, comments, sidebar, related)
     val tabAndEpSelectors =
       listOf(
         ".halim-list-eps a[href]",
         ".episodios a[href]",
         ".episode-list a[href]",
         ".list-episode a[href]",
+        ".ep-list a[href]",
         ".player-tabs a[href], .player-tabs button[data-src], .player-tabs li[data-src]",
         ".server-list a[href], .server-list button[data-src], .servers a[href]",
         ".nav-tabs a[href], .tab-player a[href]",
-        "a[data-embed], a[data-src], button[data-embed], button[data-src], li[data-embed], li[data-src]",
-        "a[href*=ep], a[href*=episode], a[href*=ตอน], a[href*=พากย์], a[href*=ซับ]",
+        ".movie-player a[data-src], .movie-player button[data-src], #player a[data-src], #player button[data-src]",
+        "a[data-embed], a[data-src], a[data-video], a[data-player], button[data-embed], button[data-src], button[data-video], li[data-embed], li[data-src]",
+        "a[onclick*=iframe], a[onclick*=player], button[onclick*=iframe], button[onclick*=player]",
       ).joinToString(", ")
 
     val interactiveNodes = doc.select(tabAndEpSelectors)
     for (node in interactiveNodes) {
-      if (node.parents().any { it.tagName() == "header" || it.tagName() == "footer" || it.tagName() == "nav" }) {
-        continue
-      }
+      if (isInsideExcludedSection(node)) continue
       val labelText = node.text().trim()
       if (labelText.isBlank() || labelText.length > 64 || isExcludedNavText(labelText)) continue
+      if (
+        labelText.contains("คอมเม้น", ignoreCase = true) ||
+          labelText.contains("ความคิดเห็น", ignoreCase = true) ||
+          labelText.contains("comment", ignoreCase = true) ||
+          labelText.contains("ตอบกลับ", ignoreCase = true) ||
+          labelText.contains("reply", ignoreCase = true)
+      ) {
+        continue
+      }
+
+      val onclickUrl = extractUrlFromOnclick(node.attr("onclick"))
+      val rawTarget =
+        node.attr("data-src").ifBlank {
+          node.attr("data-embed").ifBlank {
+            node.attr("data-video").ifBlank {
+              node.attr("data-player").ifBlank {
+                node.attr("data-url").ifBlank {
+                  onclickUrl ?: node.attr("href")
+                }
+              }
+            }
+          }
+        }
+      if (rawTarget.isBlank() || rawTarget.startsWith("#")) continue
+      if (AdBlocker.isCommentOrNonVideoUrl(rawTarget)) continue
+      // Ignore same-page fragment links like https://site/movie/#comments or #tab1
+      if (rawTarget.contains("#") && rawTarget.substringBefore("#").trimEnd('/') == cleanPageUrl.trimEnd('/')) {
+        continue
+      }
 
       val parentContext =
         (node.parent()?.parent()?.selectFirst("h3, h4, .server-name, .halim-server-name, .tab-title")?.text().orEmpty() +
@@ -702,14 +982,6 @@ class SiteScraperService {
           else -> defaultTrack
         }
 
-      val targetUrl =
-        node.attr("data-src").ifBlank {
-          node.attr("data-embed").ifBlank {
-            node.attr("data-url").ifBlank { node.attr("href") }
-          }
-        }
-      if (targetUrl.isBlank() || targetUrl.startsWith("#")) continue
-
       val epLabel =
         if (
           labelText.contains("EP", ignoreCase = true) ||
@@ -725,49 +997,156 @@ class SiteScraperService {
         label = labelText,
         track = track,
         episodeLabel = epLabel,
-        url = targetUrl,
+        url = rawTarget,
       )
     }
 
-    // 3. Embedded player <iframe> elements directly on the page
-    val iframes = doc.select("iframe[src], iframe[data-src], iframe[data-lazy-src]")
-    iframes.forEachIndexed { idx, iframe ->
-      val rawSrc =
-        iframe.attr("src").ifBlank {
-          iframe.attr("data-src").ifBlank { iframe.attr("data-lazy-src") }
-        }
-      val resolved = SafeUrlValidator.resolveUrl(pageUrl, rawSrc) ?: return@forEachIndexed
-      if (AdBlocker.isAdUrl(resolved)) return@forEachIndexed
-      if (resolved.contains("facebook.com", ignoreCase = true) || resolved.contains("youtube.com/embed", ignoreCase = true)) {
-        return@forEachIndexed
-      }
-      val trackHint =
-        AudioTrack.detectFromText("${iframe.attr("title")} ${iframe.attr("id")} ${iframe.className()} $pageTitle")
-      addSource(
-        label = "ตัวเล่นหลัก ${idx + 1}",
-        track = if (trackHint == AudioTrack.ORIGINAL) defaultTrack else trackHint,
-        episodeLabel = "เต็มเรื่อง",
-        url = resolved,
-      )
-    }
-
-    // 4. Fallback: allow sniffer to resolve directly from the movie page URL itself
+    // 5. Fallback: resolve cleanly from the main movie page URL (never a #comment fragment)
     if (sources.isEmpty()) {
       addSource(
-        label = "เล่นอัตโนมัติ (หน้าเว็บหลัก)",
+        label = "เล่นอัตโนมัติ (หน้าหลัก)",
         track = defaultTrack,
         episodeLabel = "เต็มเรื่อง",
-        url = pageUrl,
+        url = cleanPageUrl,
       )
     }
 
     return sources
   }
 
+  private fun isInsideExcludedSection(node: Element): Boolean {
+    return node.parents().any { parent ->
+      val tag = parent.tagName().lowercase()
+      val idAndClass = "${parent.id()} ${parent.className()}".lowercase()
+      tag == "header" ||
+        tag == "footer" ||
+        tag == "nav" ||
+        tag == "aside" ||
+        idAndClass.contains("comment") ||
+        idAndClass.contains("respond") ||
+        idAndClass.contains("disqus") ||
+        idAndClass.contains("sidebar") ||
+        idAndClass.contains("related") ||
+        idAndClass.contains("share") ||
+        idAndClass.contains("social")
+    }
+  }
+
+  private fun extractRankedVideoIframes(doc: Document, baseUrl: String): List<Pair<Element, String>> {
+    val iframes = doc.select("iframe[src], iframe[data-src], iframe[data-lazy-src], iframe[data-litespeed-src]")
+    val scored = mutableListOf<Triple<Int, Element, String>>()
+    val seen = mutableSetOf<String>()
+
+    for (iframe in iframes) {
+      if (isInsideExcludedSection(iframe)) continue
+      val rawSrc =
+        iframe.attr("data-src").ifBlank {
+          iframe.attr("data-lazy-src").ifBlank {
+            iframe.attr("data-litespeed-src").ifBlank { iframe.attr("src") }
+          }
+        }
+      if (rawSrc.isBlank() || AdBlocker.isCommentOrNonVideoUrl(rawSrc)) continue
+      val resolved = SafeUrlValidator.resolveUrl(baseUrl, rawSrc) ?: continue
+      if (AdBlocker.isAdUrl(resolved) || AdBlocker.isCommentOrNonVideoUrl(resolved)) continue
+      if (resolved.contains("youtube.com/embed", ignoreCase = true) && !baseUrl.contains("trailer", ignoreCase = true)) {
+        // Deprioritize YouTube trailer embeds below real movie stream players
+        if (!seen.add(resolved)) continue
+        scored.add(Triple(-5, iframe, resolved))
+        continue
+      }
+      if (!seen.add(resolved)) continue
+
+      var score = 0
+      val lowerUrl = resolved.lowercase()
+      val attrs = "${iframe.id()} ${iframe.className()} ${iframe.attr("title")}".lowercase()
+      val parentAttrs = iframe.parents().take(4).joinToString(" ") { "${it.id()} ${it.className()}" }.lowercase()
+
+      if (iframe.hasAttr("allowfullscreen") || iframe.attr("allow").contains("fullscreen", ignoreCase = true)) {
+        score += 10
+      }
+      if (
+        parentAttrs.contains("player") ||
+          parentAttrs.contains("video") ||
+          parentAttrs.contains("embed") ||
+          parentAttrs.contains("movie") ||
+          parentAttrs.contains("stream") ||
+          attrs.contains("player") ||
+          attrs.contains("video")
+      ) {
+        score += 15
+      }
+      if (
+        lowerUrl.contains("embed") ||
+          lowerUrl.contains("player") ||
+          lowerUrl.contains("stream") ||
+          lowerUrl.contains("hls") ||
+          lowerUrl.contains("video") ||
+          lowerUrl.contains("vdo") ||
+          lowerUrl.contains("play") ||
+          lowerUrl.contains("m3u8") ||
+          lowerUrl.contains("cdn")
+      ) {
+        score += 12
+      }
+      if (lowerUrl.contains("chat") || lowerUrl.contains("widget") || lowerUrl.contains("plugin")) {
+        score -= 30
+      }
+
+      if (score >= 0) {
+        scored.add(Triple(score, iframe, resolved))
+      }
+    }
+
+    return scored.sortedByDescending { it.first }.map { Pair(it.second, it.third) }
+  }
+
+  private fun findBestVideoIframe(doc: Document, baseUrl: String): String? {
+    return extractRankedVideoIframes(doc, baseUrl).firstOrNull()?.second
+  }
+
+  private fun scanHtmlForEmbedIframeUrl(html: String, baseUrl: String): String? {
+    val embedRegex =
+      Regex(
+        """https?:\\?/\\?/[^\s"'<>\\]+?(?:embed|player|stream|vdo|hls|play\.php|watch)[^\s"'<>\\]*""",
+        RegexOption.IGNORE_CASE,
+      )
+    return embedRegex.findAll(html)
+      .map { it.value.replace("\\/", "/").replace("&amp;", "&") }
+      .mapNotNull { SafeUrlValidator.resolveUrl(baseUrl, it) }
+      .firstOrNull { candidate ->
+        candidate != baseUrl &&
+          !AdBlocker.isAdUrl(candidate) &&
+          !AdBlocker.isCommentOrNonVideoUrl(candidate) &&
+          !candidate.endsWith(".js", ignoreCase = true) &&
+          !candidate.endsWith(".css", ignoreCase = true) &&
+          !candidate.endsWith(".png", ignoreCase = true) &&
+          !candidate.endsWith(".jpg", ignoreCase = true) &&
+          !candidate.contains("youtube.com", ignoreCase = true)
+      }
+  }
+
+  private fun extractUrlFromOnclick(onclick: String): String? {
+    if (onclick.isBlank()) return null
+    val match = Regex("""['"](https?://[^'"]+)['"]""").find(onclick)
+    return match?.groupValues?.getOrNull(1)
+  }
+
   private fun scanHtmlForDirectStream(html: String, baseUrl: String): String? {
+    // Include any Dean Edwards packed JS payloads (eval(function(p,a,c,k,e,d)...)) in our scan
+    val unpackedSegments = unpackPackedJsPayloads(html)
+    val combinedHtml =
+      if (unpackedSegments.isEmpty()) html
+      else buildString {
+        append(html)
+        unpackedSegments.forEach {
+          append('\n')
+          append(it)
+        }
+      }
+
     // 1. Direct .m3u8 / .mp4 matches
     val directMatches =
-      M3U8_OR_MP4_REGEX.findAll(html)
+      M3U8_OR_MP4_REGEX.findAll(combinedHtml)
         .map { it.value.replace("\\/", "/").replace("&amp;", "&") }
         .mapNotNull { SafeUrlValidator.resolveUrl(baseUrl, it) }
         .filter { !AdBlocker.isAdUrl(it) && AdBlocker.isLikelyVideoStream(it) }
@@ -777,9 +1156,9 @@ class SiteScraperService {
     directMatches.firstOrNull { AdBlocker.isHlsUrl(it) }?.let { return it }
     directMatches.firstOrNull()?.let { return it }
 
-    // 2. Quoted player config sources (file: "...", source: "...")
+    // 2. Quoted player config sources (file: "...", source: "...", hls.loadSource("..."))
     val quotedMatches =
-      QUOTED_SOURCE_REGEX.findAll(html)
+      QUOTED_SOURCE_REGEX.findAll(combinedHtml)
         .map { it.groupValues[1].replace("\\/", "/").replace("&amp;", "&") }
         .mapNotNull { SafeUrlValidator.resolveUrl(baseUrl, it) }
         .filter { !AdBlocker.isAdUrl(it) && AdBlocker.isLikelyVideoStream(it) }
@@ -788,7 +1167,7 @@ class SiteScraperService {
     quotedMatches.firstOrNull()?.let { return it }
 
     // 3. Base64-obfuscated atob("...") player links
-    for (match in ATOB_REGEX.findAll(html)) {
+    for (match in ATOB_REGEX.findAll(combinedHtml)) {
       val decoded =
         runCatching {
           String(Base64.decode(match.groupValues[1], Base64.DEFAULT), Charsets.UTF_8)
@@ -800,6 +1179,56 @@ class SiteScraperService {
     }
 
     return null
+  }
+
+  /**
+   * Pure-Kotlin unpacker for common P.A.C.K.E.R. obfuscated player scripts:
+   * eval(function(p,a,c,k,e,d){...}('payload',radix,count,'sym|list'.split('|')))
+   * Never executes any JavaScript; only performs safe string substitution.
+   */
+  private fun unpackPackedJsPayloads(html: String): List<String> {
+    if (!html.contains("eval(function(p,a,c,k,e", ignoreCase = true)) return emptyList()
+    val packerRegex =
+      Regex(
+        """eval\(function\(p,a,c,k,e,[dr]\)\{.*?\}\('((?:\\.|[^'\\])*)'\s*,\s*(\d+)\s*,\s*(\d+)\s*,\s*'((?:\\.|[^'\\])*)'\.split\('\|'\)""",
+        setOf(RegexOption.DOT_MATCHES_ALL),
+      )
+    val results = mutableListOf<String>()
+    for (match in packerRegex.findAll(html).take(3)) {
+      val payload =
+        match.groupValues[1]
+          .replace("\\'", "'")
+          .replace("\\\"", "\"")
+          .replace("\\\\", "\\")
+      val radix = match.groupValues[2].toIntOrNull()?.coerceIn(2, 62) ?: continue
+      val count = match.groupValues[3].toIntOrNull()?.coerceIn(1, 5_000) ?: continue
+      val symtab = match.groupValues[4].split('|')
+
+      val unpacked =
+        Regex("""\b\w+\b""").replace(payload) { wordMatch ->
+          val token = wordMatch.value
+          val idx = decodeBaseN(token, radix)
+          if (idx in 0 until count && idx < symtab.size && symtab[idx].isNotEmpty()) {
+            symtab[idx]
+          } else {
+            token
+          }
+        }
+      results.add(unpacked)
+    }
+    return results
+  }
+
+  private fun decodeBaseN(token: String, radix: Int): Int {
+    val alphabet = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
+    var acc = 0
+    for (ch in token) {
+      val digit = alphabet.indexOf(ch)
+      if (digit < 0 || digit >= radix) return -1
+      acc = acc * radix + digit
+      if (acc > 100_000) return -1
+    }
+    return acc
   }
 
   private fun extractImageUrl(img: Element, baseUrl: String): String? {

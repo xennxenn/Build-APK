@@ -15,9 +15,9 @@ import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
-import androidx.compose.foundation.lazy.items
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.ExpandMore
+import androidx.compose.material.icons.rounded.Menu
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.MaterialTheme
@@ -32,7 +32,6 @@ import androidx.compose.ui.unit.dp
 import com.example.R
 import com.example.data.model.AudioTrack
 import com.example.data.model.MovieItem
-import com.example.data.model.SiteCategory
 import com.example.ui.components.CinemaActionButton
 import com.example.ui.components.CinemaFilterChip
 import com.example.ui.components.CinemaPosterCard
@@ -44,14 +43,13 @@ import com.example.ui.viewmodel.CategoryBrowseState
 
 @Composable
 fun CategoriesScreen(
-  categories: List<SiteCategory>,
   state: CategoryBrowseState,
   isWideLayout: Boolean,
-  onSelectCategory: (SiteCategory) -> Unit,
   onSelectAudioFilter: (AudioTrack?) -> Unit,
   onMovieClick: (MovieItem) -> Unit,
   onLoadMore: () -> Unit,
   onRetry: () -> Unit,
+  onOpenSideCategories: (() -> Unit)? = null,
   modifier: Modifier = Modifier,
 ) {
   val horizontalPad = if (isWideLayout) 28.dp else 16.dp
@@ -66,7 +64,7 @@ fun CategoriesScreen(
     }
 
   Column(modifier = modifier.fillMaxSize().padding(top = 16.dp)) {
-    // Header + Audio Track Filter
+    // Header (Categories are selected exclusively from the Side Panel / Side Drawer)
     Row(
       modifier = Modifier.fillMaxWidth().padding(horizontal = horizontalPad),
       horizontalArrangement = Arrangement.SpaceBetween,
@@ -79,32 +77,26 @@ fun CategoriesScreen(
           color = TheaterSnow,
         )
         Text(
-          text = "แบ่งตามหมวดหมู่จากเว็บไซต์แบบเรียลไทม์",
+          text =
+            if (isWideLayout) "เลือกเปลี่ยนหมวดหมู่ได้จากแถบด้านซ้าย"
+            else "เลือกเปลี่ยนหมวดหมู่ได้จากเมนูแถบด้านข้าง",
           style = MaterialTheme.typography.bodySmall,
           color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+      }
+
+      if (!isWideLayout && onOpenSideCategories != null) {
+        CinemaActionButton(
+          text = stringResource(R.string.nav_categories),
+          icon = Icons.Rounded.Menu,
+          primary = false,
+          onClick = onOpenSideCategories,
+          modifier = Modifier.testTag("category_open_side_drawer"),
         )
       }
     }
 
     Spacer(modifier = Modifier.height(14.dp))
-
-    // Dynamic Website Category Pills
-    if (categories.isNotEmpty()) {
-      LazyRow(
-        contentPadding = PaddingValues(horizontal = horizontalPad),
-        horizontalArrangement = Arrangement.spacedBy(10.dp),
-      ) {
-        items(categories, key = { it.url }) { cat ->
-          CinemaFilterChip(
-            label = cat.name,
-            selected = state.selectedCategory?.url == cat.url,
-            onClick = { onSelectCategory(cat) },
-            modifier = Modifier.testTag("category_chip_${cat.id}"),
-          )
-        }
-      }
-      Spacer(modifier = Modifier.height(10.dp))
-    }
 
     // Audio / Sub quick filter chips
     LazyRow(

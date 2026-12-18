@@ -1,11 +1,13 @@
 <resources>
-    <string name="app_name">CineBeam TV</string>
+    <string name="app_name">DooTV</string>
 
     <!-- Navigation -->
     <string name="nav_home">หน้าหลัก</string>
     <string name="nav_categories">หมวดหมู่</string>
     <string name="nav_search">ค้นหา</string>
+    <string name="nav_favorites">ถูกใจ</string>
     <string name="nav_history">ประวัติรับชม</string>
+    <string name="nav_profiles">โปรไฟล์เว็บ</string>
     <string name="nav_settings">ตั้งค่า</string>
 
     <!-- Home & Browse -->
@@ -14,14 +16,14 @@
     <string name="hero_details">รายละเอียด</string>
     <string name="section_continue_watching">ดูต่อจากที่ค้างไว้</string>
     <string name="section_realtime_latest">อัปเดตล่าสุดแบบเรียลไทม์</string>
-    <string name="section_favorites">รายการโปรดของคุณ</string>
-    <string name="action_refresh">รีเฟรชเรียลไทม์</string>
+    <string name="section_favorites">รายการที่ถูกใจ</string>
+    <string name="action_refresh">รีเฟรช</string>
     <string name="action_load_more">โหลดเพิ่ม</string>
     <string name="action_retry">ลองใหม่อีกครั้ง</string>
     <string name="action_back">กลับ</string>
-    <string name="status_live_connected">เชื่อมต่อเรียลไทม์</string>
+    <string name="status_live_connected">ออนไลน์</string>
     <string name="status_loading_catalog">กำลังดึงข้อมูลล่าสุดจากเว็บ…</string>
-    <string name="status_error_network">ไม่สามารถเชื่อมต่อแหล่งข้อมูลได้ กรุณาตรวจสอบอินเทอร์เน็ตหรือเปลี่ยนโดเมนสำรองในการตั้งค่า</string>
+    <string name="status_error_network">ไม่สามารถเชื่อมต่อเว็บไซต์นี้ได้ ลองสลับโปรไฟล์เว็บอื่นจากเมนูด้านข้างหรือกดลองใหม่</string>
 
     <!-- Tracks & Badges -->
     <string name="track_thai_dub">พากย์ไทย</string>
@@ -35,10 +37,22 @@
     <string name="detail_select_episode">เลือกตอน (Episodes)</string>
     <string name="detail_select_server">เซิร์ฟเวอร์สำรอง</string>
     <string name="detail_synopsis">เรื่องย่อ</string>
-    <string name="detail_add_favorite">เพิ่มในรายการโปรด</string>
-    <string name="detail_remove_favorite">อยู่ในรายการโปรดแล้ว</string>
+    <string name="detail_add_favorite">ถูกใจ</string>
+    <string name="detail_remove_favorite">ถูกใจแล้ว</string>
     <string name="detail_loading">กำลังดึงข้อมูลวิดีโอและตัวเลือกเสียง…</string>
     <string name="detail_no_episodes">พร้อมเล่นทันที</string>
+
+    <!-- Favorites -->
+    <string name="favorites_title">รายการที่กดถูกใจไว้</string>
+    <string name="favorites_empty">ยังไม่มีรายการที่กดถูกใจ กดปุ่มหัวใจในหน้าหนังหรือซีรีส์ที่ชอบเพื่อเก็บไว้ดูภายหลัง</string>
+
+    <!-- Profiles -->
+    <string name="profiles_title">โปรไฟล์เว็บไซต์</string>
+    <string name="profiles_subtitle">เลือกเว็บที่ต้องการรับชม หรือเพิ่มโปรไฟล์เว็บไซต์ใหม่ได้เอง</string>
+    <string name="profiles_add_new">เพิ่มโปรไฟล์เว็บใหม่</string>
+    <string name="profiles_name_hint">ชื่อโปรไฟล์ (เช่น ดูหนัง 4K)</string>
+    <string name="profiles_url_hint">URL เว็บไซต์ (เช่น https://www.example.com/)</string>
+    <string name="profiles_active_badge">ใช้งานอยู่</string>
 
     <!-- Search -->
     <string name="search_placeholder">ค้นหาชื่อหนัง ซีรีส์ หรืออนิเมะ…</string>
@@ -60,20 +74,22 @@
     <string name="player_switch_audio">สลับเสียง / ซับ</string>
     <string name="player_aspect_ratio">อัตราส่วนจอ</string>
     <string name="player_remote_hint">รีโมท: ซ้าย/ขวา กรอ 10 วิ • OK เล่น/หยุด • บน/ล่าง เมนู • กลับ ออก</string>
-    <string name="player_embed_mode">โหมดเล่นผ่านตัวกรองโฆษณา</string>
+    <string name="player_embed_mode">โหมดตัวเล่นเว็บ</string>
     <string name="player_native_mode">โหมด ExoPlayer HD</string>
     <string name="player_next_episode">ตอนถัดไป</string>
     <string name="player_prev_episode">ตอนก่อนหน้า</string>
-    <string name="player_error_extract">ไม่สามารถดึงวิดีโอจากเซิร์ฟเวอร์นี้ได้ ลองสลับเซิร์ฟเวอร์หรือสลับเป็นโหมดกรองโฆษณา</string>
+    <string name="player_error_extract">ไม่สามารถดึงวิดีโอจากเซิร์ฟเวอร์นี้ได้ ลองสลับเซิร์ฟเวอร์หรือสลับเป็นโหมดตัวเล่นเว็บ</string>
 
-    <!-- Settings -->
-    <string name="settings_title">ตั้งค่าโปรเจคเตอร์และแหล่งข้อมูล</string>
-    <string name="settings_base_url_label">URL เว็บไซต์หลัก (Realtime Source)</string>
+    <!-- Settings & Update -->
+    <string name="settings_title">ตั้งค่าและอัปเดตแอป</string>
     <string name="settings_default_audio_label">เสียงเริ่มต้นเมื่อกดเล่นอัตโนมัติ</string>
     <string name="settings_ad_blocker_label">ระบบบล็อกโฆษณาและป๊อปอัปอัตโนมัติ</string>
     <string name="settings_ad_blocker_desc">กรองสคริปต์โฆษณา ป๊อปอัป และแบนเนอร์รบกวนขณะดึงวิดีโอ</string>
     <string name="settings_projector_remote_guide">คู่มือการใช้รีโมททีวี / โปรเจคเตอร์</string>
     <string name="settings_save">บันทึกการตั้งค่า</string>
-    <string name="settings_reset_url">คืนค่า 123-hdr.com</string>
     <string name="settings_saved_toast">บันทึกการตั้งค่าเรียบร้อย</string>
+    <string name="update_section_title">อัปเดตเวอร์ชัน DooTV ผ่านแอป</string>
+    <string name="update_url_label">URL ตรวจสอบอัปเดต (GitHub Releases API หรือไฟล์ version.json)</string>
+    <string name="update_check_button">ตรวจสอบเวอร์ชันใหม่</string>
+    <string name="update_open_download">ดาวน์โหลดและอัปเดตเลย</string>
 </resources>

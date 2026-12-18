@@ -1,20 +1,15 @@
 package com.example.ui.screens
 
-import android.annotation.SuppressLint
 import android.app.Activity
 import android.content.Context
 import android.content.ContextWrapper
+import android.content.Intent
+import android.content.pm.ActivityInfo
 import android.graphics.Color as AndroidColor
+import android.net.Uri
 import android.view.KeyEvent as AndroidKeyEvent
 import android.view.ViewGroup
 import android.view.WindowManager
-import android.webkit.CookieManager
-import android.webkit.WebChromeClient
-import android.webkit.WebResourceRequest
-import android.webkit.WebResourceResponse
-import android.webkit.WebSettings
-import android.webkit.WebView
-import android.webkit.WebViewClient
 import androidx.activity.compose.BackHandler
 import androidx.annotation.OptIn
 import androidx.compose.animation.AnimatedVisibility
@@ -27,31 +22,31 @@ import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.AspectRatio
+import androidx.compose.material.icons.rounded.Cast
 import androidx.compose.material.icons.rounded.ClosedCaption
 import androidx.compose.material.icons.rounded.Dns
 import androidx.compose.material.icons.rounded.Forward10
+import androidx.compose.material.icons.rounded.OpenInBrowser
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.RecordVoiceOver
 import androidx.compose.material.icons.rounded.Replay10
-import androidx.compose.material.icons.rounded.Shield
+import androidx.compose.material.icons.rounded.ScreenRotation
 import androidx.compose.material.icons.rounded.SkipNext
 import androidx.compose.material.icons.rounded.SkipPrevious
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
@@ -68,8 +63,6 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.alpha
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Brush
@@ -101,9 +94,9 @@ import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
 import com.example.R
+import com.example.data.local.ExternalPlayerPreference
 import com.example.data.model.AudioTrack
 import com.example.data.model.VideoServerSource
-import com.example.data.network.AdBlocker
 import com.example.data.network.SafeUrlValidator
 import com.example.data.network.SiteScraperService
 import com.example.ui.components.CinemaActionButton
@@ -115,20 +108,23 @@ import com.example.ui.theme.ObsidianVoid
 import com.example.ui.theme.ProjectorGold
 import com.example.ui.theme.SapphireAccent
 import com.example.ui.theme.TheaterSnow
+import com.example.ui.util.ExternalPlayerLauncher
 import com.example.ui.viewmodel.PlayerSession
-import java.io.ByteArrayInputStream
 import java.util.Locale
 import kotlinx.coroutines.delay
 import okhttp3.OkHttpClient
 
+/**
+ * 100% Native Media3 ExoPlayer Cinema Screen (WebView-free) with VLC / MX Player external handoff.
+ */
 @OptIn(UnstableApi::class)
+@kotlin.OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun CinemaPlayerScreen(
   session: PlayerSession,
   okHttpClient: OkHttpClient,
   adBlockEnabled: Boolean,
-  onSnifferCaptured: (String, Map<String, String>) -> Unit,
-  onToggleEmbedMode: (Boolean) -> Unit,
+  preferredPlayer: ExternalPlayerPreference,
   onSwitchAudioTrack: (AudioTrack) -> Unit,
   onSwitchSource: (VideoServerSource, Boolean) -> Unit,
   onSaveProgress: (Long, Long) -> Unit,
@@ -137,6 +133,7 @@ fun CinemaPlayerScreen(
 ) {
   val context = LocalContext.current
   val activity = remember(context) { context.findActivity() }
+  var forceLandscapeInPlayer by remember { mutableStateOf(false) }
 
   // Keep projector/TV screen awake and hide system bars for true cinema immersion
   DisposableEffect(activity) {
@@ -149,6 +146,7 @@ fun CinemaPlayerScreen(
       controller.hide(WindowInsetsCompat.Type.systemBars())
     }
     onDispose {
+      activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
       if (window != null) {
         window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         val controller = WindowCompat.getInsetsController(window, window.decorView)
@@ -168,7 +166,6 @@ fun CinemaPlayerScreen(
     mutableLongStateOf(session.resumePositionMs)
   }
   var totalDurationMs by remember(session.currentSource.id) { mutableLongStateOf(0L) }
-  var snifferTimedOut by remember(session.currentSource.id) { mutableStateOf(false) }
 
   val resizeModes =
     remember {
@@ -180,17 +177,33 @@ fun CinemaPlayerScreen(
     }
 
   val resolved = session.resolvedStream
+  var forceInternalNow by remember(session.currentSource.id, resolved?.streamUrl) {
+    mutableStateOf(false)
+  }
+  var launchedExternalOnce by remember(session.currentSource.id, resolved?.streamUrl) {
+    mutableStateOf(false)
+  }
+  val preferExternalForStream =
+    preferredPlayer != ExternalPlayerPreference.INTERNAL_EXO && !forceInternalNow
   val useNativeExoPlayer =
-    !session.forceEmbedMode && resolved != null && resolved.isDirectMedia
-  val shouldRunSnifferOrEmbed =
-    resolved != null && (!resolved.isDirectMedia || session.forceEmbedMode)
+    resolved != null && resolved.isDirectMedia && !preferExternalForStream
+  val showExternalHandoffCard =
+    resolved != null && resolved.isDirectMedia && preferExternalForStream
+  val needsExternalBrowserChoice =
+    !session.isResolving && resolved != null && !resolved.isDirectMedia
 
-  // If sniffer hasn't captured a direct .m3u8/.mp4 after 9s, automatically promote the ad-blocked embed view
-  LaunchedEffect(session.currentSource.id, resolved?.streamUrl, resolved?.isDirectMedia) {
-    snifferTimedOut = false
-    if (resolved != null && !resolved.isDirectMedia && !session.forceEmbedMode) {
-      delay(9_000L)
-      snifferTimedOut = true
+  // Auto-launch VLC / MX Player / Chooser when user selected an external player as default
+  LaunchedEffect(showExternalHandoffCard, resolved?.streamUrl) {
+    if (showExternalHandoffCard && resolved != null && !launchedExternalOnce) {
+      launchedExternalOnce = true
+      ExternalPlayerLauncher.launchPreferredPlayer(
+        context = context,
+        preference = preferredPlayer,
+        streamUrl = resolved.streamUrl,
+        title = "${session.detail.title} (${session.selectedTrack.shortBadge})",
+        headers = resolved.headers,
+        isHls = resolved.isHls,
+      )
     }
   }
 
@@ -210,7 +223,7 @@ fun CinemaPlayerScreen(
     }
   }
 
-  // Build ExoPlayer instance whenever a direct stream is ready
+  // Build Media3 ExoPlayer whenever a direct HLS/MP4 stream is ready
   val exoPlayer =
     remember(resolved?.streamUrl, useNativeExoPlayer) {
       if (!useNativeExoPlayer || resolved == null) {
@@ -224,10 +237,10 @@ fun CinemaPlayerScreen(
         val loadControl =
           DefaultLoadControl.Builder()
             .setBufferDurationsMs(
-              /* minBufferMs = */ 15_000,
-              /* maxBufferMs = */ 60_000,
-              /* bufferForPlaybackMs = */ 2_000,
-              /* bufferForPlaybackAfterRebufferMs = */ 4_000,
+              15_000, // minBufferMs
+              50_000, // maxBufferMs
+              1_500, // bufferForPlaybackMs
+              3_000, // bufferForPlaybackAfterRebufferMs
             )
             .build()
 
@@ -241,7 +254,7 @@ fun CinemaPlayerScreen(
               mediaItemBuilder.setMimeType(MimeTypes.APPLICATION_M3U8)
             }
             setMediaItem(mediaItemBuilder.build())
-            if (session.resumePositionMs > 3_000L) {
+            if (session.resumePositionMs > 5_000L) {
               seekTo(session.resumePositionMs)
             }
             playWhenReady = true
@@ -260,9 +273,9 @@ fun CinemaPlayerScreen(
             isPlaying = playing
           }
 
-          override fun onPlaybackStateChanged(playbackState: Int) {
-            isBuffering = playbackState == Player.STATE_BUFFERING
-            if (playbackState == Player.STATE_READY) {
+          override fun onPlaybackStateChanged(state: Int) {
+            isBuffering = state == Player.STATE_BUFFERING
+            if (state == Player.STATE_READY) {
               playerError = null
               val dur = exoPlayer.duration
               if (dur != C.TIME_UNSET && dur > 0L) {
@@ -273,7 +286,7 @@ fun CinemaPlayerScreen(
 
           override fun onPlayerError(error: PlaybackException) {
             playerError =
-              "ไม่สามารถเล่นสตรีมนี้ด้วย ExoPlayer (${error.errorCodeName}) — กำลังเปิดโหมดกรองโฆษณา หรือลองเปลี่ยนเซิร์ฟเวอร์"
+              "ไม่สามารถเล่นสตรีมนี้ได้ (${error.errorCodeName}) ลองเปลี่ยนเซิร์ฟเวอร์ หรือเปิดเล่นในเบราว์เซอร์"
           }
         }
       exoPlayer.addListener(listener)
@@ -289,48 +302,49 @@ fun CinemaPlayerScreen(
     }
   }
 
-  // Poll ExoPlayer playback position & periodically persist Watch History to Room
+  // Periodic watch progress polling & auto-save every 10 seconds
   LaunchedEffect(exoPlayer) {
-    if (exoPlayer != null) {
-      var ticks = 0
-      while (true) {
-        val pos = exoPlayer.currentPosition.coerceAtLeast(0L)
-        val dur = exoPlayer.duration.takeIf { it != C.TIME_UNSET && it > 0L } ?: totalDurationMs
-        currentPositionMs = pos
-        if (dur > 0L) totalDurationMs = dur
-        ticks++
-        if (ticks % 5 == 0 && pos > 2_000L) {
-          onSaveProgress(pos, dur)
-        }
-        delay(1_000L)
+    if (exoPlayer == null) return@LaunchedEffect
+    var ticks = 0
+    while (true) {
+      delay(1_000L)
+      val pos = exoPlayer.currentPosition.coerceAtLeast(0L)
+      val dur = exoPlayer.duration.takeIf { it != C.TIME_UNSET && it > 0L } ?: totalDurationMs
+      currentPositionMs = pos
+      if (dur > 0L) totalDurationMs = dur
+      ticks++
+      if (ticks % 10 == 0 && pos > 3_000L) {
+        onSaveProgress(pos, dur)
       }
     }
   }
 
-  // Sources for episode/server cycling
+  // Find previous / next episodes on the same track
   val trackSources =
     remember(session.detail.sources, session.selectedTrack) {
-      session.detail.sources.filter { it.audioTrack == session.selectedTrack }.ifEmpty {
-        session.detail.sources
-      }
+      session.detail.sources
+        .filter { it.audioTrack == session.selectedTrack }
+        .ifEmpty { session.detail.sources }
     }
-  val currentSourceIdx =
-    remember(trackSources, session.currentSource.id) {
-      trackSources.indexOfFirst { it.id == session.currentSource.id }.coerceAtLeast(0)
-    }
+  val currentSourceIdx = trackSources.indexOfFirst { it.id == session.currentSource.id }
   val hasPrevEpisode = currentSourceIdx > 0
-  val hasNextEpisode = currentSourceIdx < trackSources.lastIndex
-
-  val rootFocusRequester = remember { FocusRequester() }
-  LaunchedEffect(useNativeExoPlayer) {
-    runCatching { rootFocusRequester.requestFocus() }
-  }
+  val hasNextEpisode = currentSourceIdx in 0 until (trackSources.lastIndex)
 
   BackHandler {
     if (showControls && useNativeExoPlayer) {
       showControls = false
     } else {
-      onClose(currentPositionMs, totalDurationMs)
+      val pos = exoPlayer?.currentPosition?.coerceAtLeast(0L) ?: currentPositionMs
+      val dur =
+        exoPlayer?.duration?.takeIf { it != C.TIME_UNSET && it > 0L } ?: totalDurationMs
+      onClose(pos, dur)
+    }
+  }
+
+  val rootFocusRequester = remember { FocusRequester() }
+  LaunchedEffect(useNativeExoPlayer) {
+    if (useNativeExoPlayer) {
+      runCatching { rootFocusRequester.requestFocus() }
     }
   }
 
@@ -343,86 +357,84 @@ fun CinemaPlayerScreen(
         .focusable()
         .onPreviewKeyEvent { keyEvent ->
           if (keyEvent.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
-          val code = keyEvent.nativeKeyEvent.keyCode
-          lastInteractionToken++
-          when (code) {
+          val nativeKey = keyEvent.nativeKeyEvent.keyCode
+          val player = exoPlayer
+          when (nativeKey) {
             AndroidKeyEvent.KEYCODE_MEDIA_PLAY_PAUSE -> {
-              exoPlayer?.let { p ->
-                if (p.isPlaying) p.pause() else p.play()
+              if (player != null) {
+                if (player.isPlaying) player.pause() else player.play()
                 showControls = true
+                lastInteractionToken++
                 return@onPreviewKeyEvent true
               }
               false
             }
-            AndroidKeyEvent.KEYCODE_DPAD_CENTER,
-            AndroidKeyEvent.KEYCODE_ENTER,
-            AndroidKeyEvent.KEYCODE_SPACE -> {
-              if (!showControls && exoPlayer != null) {
-                if (exoPlayer.isPlaying) exoPlayer.pause() else exoPlayer.play()
+
+            AndroidKeyEvent.KEYCODE_DPAD_CENTER, AndroidKeyEvent.KEYCODE_ENTER -> {
+              if (useNativeExoPlayer && !showControls && player != null) {
+                if (player.isPlaying) player.pause() else player.play()
                 showControls = true
+                lastInteractionToken++
                 return@onPreviewKeyEvent true
               }
               false
             }
-            AndroidKeyEvent.KEYCODE_DPAD_LEFT,
-            AndroidKeyEvent.KEYCODE_MEDIA_REWIND -> {
-              if (!showControls && exoPlayer != null) {
-                val target = (exoPlayer.currentPosition - 10_000L).coerceAtLeast(0L)
-                exoPlayer.seekTo(target)
+
+            AndroidKeyEvent.KEYCODE_DPAD_LEFT, AndroidKeyEvent.KEYCODE_MEDIA_REWIND -> {
+              if (useNativeExoPlayer && !showControls && player != null) {
+                val target = (player.currentPosition - 10_000L).coerceAtLeast(0L)
+                player.seekTo(target)
                 currentPositionMs = target
                 seekFeedbackText = "-10 วิ"
+                lastInteractionToken++
                 return@onPreviewKeyEvent true
               }
               false
             }
-            AndroidKeyEvent.KEYCODE_DPAD_RIGHT,
-            AndroidKeyEvent.KEYCODE_MEDIA_FAST_FORWARD -> {
-              if (!showControls && exoPlayer != null) {
+
+            AndroidKeyEvent.KEYCODE_DPAD_RIGHT, AndroidKeyEvent.KEYCODE_MEDIA_FAST_FORWARD -> {
+              if (useNativeExoPlayer && !showControls && player != null) {
                 val maxDur = totalDurationMs.takeIf { it > 0L } ?: Long.MAX_VALUE
-                val target = (exoPlayer.currentPosition + 10_000L).coerceAtMost(maxDur)
-                exoPlayer.seekTo(target)
+                val target = (player.currentPosition + 10_000L).coerceAtMost(maxDur)
+                player.seekTo(target)
                 currentPositionMs = target
                 seekFeedbackText = "+10 วิ"
+                lastInteractionToken++
                 return@onPreviewKeyEvent true
               }
               false
             }
+
             AndroidKeyEvent.KEYCODE_DPAD_UP,
             AndroidKeyEvent.KEYCODE_DPAD_DOWN,
             AndroidKeyEvent.KEYCODE_MENU -> {
-              if (!showControls) {
+              if (useNativeExoPlayer && !showControls) {
                 showControls = true
+                lastInteractionToken++
                 return@onPreviewKeyEvent true
               }
               false
             }
-            AndroidKeyEvent.KEYCODE_MEDIA_NEXT -> {
-              if (hasNextEpisode) {
-                onSwitchSource(trackSources[currentSourceIdx + 1], false)
-                return@onPreviewKeyEvent true
-              }
-              false
-            }
-            AndroidKeyEvent.KEYCODE_MEDIA_PREVIOUS -> {
-              if (hasPrevEpisode) {
-                onSwitchSource(trackSources[currentSourceIdx - 1], false)
-                return@onPreviewKeyEvent true
-              }
-              false
-            }
+
             else -> false
           }
         }
-        .clickable(
-          interactionSource = remember { MutableInteractionSource() },
-          indication = null,
-        ) {
-          showControls = !showControls
-          lastInteractionToken++
-        }
+        .then(
+          if (useNativeExoPlayer) {
+            Modifier.clickable(
+              interactionSource = remember { MutableInteractionSource() },
+              indication = null,
+            ) {
+              showControls = !showControls
+              lastInteractionToken++
+            }
+          } else {
+            Modifier
+          }
+        )
         .testTag("cinema_player_root")
   ) {
-    // 1. Native Media3 ExoPlayer Surface
+    // 1. Native Hardware-Accelerated Media3 ExoPlayer Surface
     if (useNativeExoPlayer && exoPlayer != null) {
       val currentResizeMode = resizeModes[resizeModeIndex].first
       AndroidView(
@@ -449,30 +461,224 @@ fun CinemaPlayerScreen(
       )
     }
 
-    // 2. Ad-Blocked Stream Sniffer / Clean Embed Player Fallback
-    if (shouldRunSnifferOrEmbed && resolved != null) {
-      val showVisibleEmbed = session.forceEmbedMode || snifferTimedOut
-      AdFreeStreamWebView(
-        targetUrl = resolved.streamUrl,
-        refererUrl = resolved.headers["Referer"] ?: session.currentSource.refererUrl,
-        adBlockEnabled = adBlockEnabled,
-        onStreamCaptured = { capturedUrl, headers ->
-          if (!session.forceEmbedMode) {
-            onSnifferCaptured(capturedUrl, headers)
+    // 2a. External Player Handoff Card (when user selected VLC / MX Player / Chooser as default)
+    val activeError = playerError ?: session.errorMessage
+    if (showExternalHandoffCard && resolved != null && activeError == null) {
+      Box(
+        modifier = Modifier.fillMaxSize().background(ObsidianVoid.copy(alpha = 0.94f)),
+        contentAlignment = Alignment.Center,
+      ) {
+        Surface(
+          shape = RoundedCornerShape(22.dp),
+          color = ObsidianCard,
+          modifier = Modifier.padding(24.dp),
+        ) {
+          Column(
+            modifier = Modifier.padding(28.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(16.dp),
+          ) {
+            Text(
+              text = session.detail.title,
+              style = MaterialTheme.typography.headlineSmall,
+              color = TheaterSnow,
+              textAlign = TextAlign.Center,
+              maxLines = 2,
+              overflow = TextOverflow.Ellipsis,
+            )
+            Text(
+              text = "ส่งสตรีมวิดีโอไปยัง ${preferredPlayer.displayName} แล้ว คุณสามารถเลือกเปิดแอปอื่นหรือกลับมาเล่นในแอปได้:",
+              style = MaterialTheme.typography.bodyMedium,
+              color = MaterialTheme.colorScheme.onSurfaceVariant,
+              textAlign = TextAlign.Center,
+            )
+            FlowRow(
+              horizontalArrangement = Arrangement.spacedBy(10.dp, Alignment.CenterHorizontally),
+              verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+              CinemaActionButton(
+                text = "เปิดด้วย VLC",
+                icon = Icons.Rounded.Cast,
+                primary = true,
+                onClick = {
+                  ExternalPlayerLauncher.openInVlc(
+                    context = context,
+                    streamUrl = resolved.streamUrl,
+                    title = "${session.detail.title} (${session.selectedTrack.shortBadge})",
+                    headers = resolved.headers,
+                    isHls = resolved.isHls,
+                  )
+                },
+                modifier = Modifier.testTag("player_handoff_vlc"),
+              )
+              CinemaActionButton(
+                text = "เปิดด้วย MX Player",
+                icon = Icons.Rounded.Cast,
+                primary = false,
+                onClick = {
+                  ExternalPlayerLauncher.openInMxPlayer(
+                    context = context,
+                    streamUrl = resolved.streamUrl,
+                    title = "${session.detail.title} (${session.selectedTrack.shortBadge})",
+                    headers = resolved.headers,
+                    isHls = resolved.isHls,
+                  )
+                },
+                modifier = Modifier.testTag("player_handoff_mx"),
+              )
+              CinemaActionButton(
+                text = "เลือกแอปวิดีโออื่น",
+                icon = Icons.Rounded.OpenInBrowser,
+                primary = false,
+                onClick = {
+                  ExternalPlayerLauncher.openWithChooser(
+                    context = context,
+                    streamUrl = resolved.streamUrl,
+                    title = "${session.detail.title} (${session.selectedTrack.shortBadge})",
+                    headers = resolved.headers,
+                    isHls = resolved.isHls,
+                  )
+                },
+                modifier = Modifier.testTag("player_handoff_chooser"),
+              )
+              CinemaActionButton(
+                text = "เล่นในแอป (ExoPlayer)",
+                icon = Icons.Rounded.PlayArrow,
+                primary = false,
+                onClick = { forceInternalNow = true },
+                modifier = Modifier.testTag("player_handoff_internal"),
+              )
+              CinemaActionButton(
+                text = stringResource(R.string.action_back),
+                icon = Icons.AutoMirrored.Rounded.ArrowBack,
+                primary = false,
+                onClick = { onClose(currentPositionMs, totalDurationMs) },
+              )
+            }
           }
-        },
-        modifier =
-          Modifier.fillMaxSize()
-            .alpha(if (showVisibleEmbed) 1f else 0.01f)
-            .testTag("adfree_stream_webview"),
-      )
+        }
+      }
+    }
+
+    // 2b. Clean Native Playback Choice Card when a site encrypts its player behind JS/Cloudflare
+    if (needsExternalBrowserChoice && resolved != null && activeError == null) {
+      Box(
+        modifier = Modifier.fillMaxSize().background(ObsidianVoid.copy(alpha = 0.94f)),
+        contentAlignment = Alignment.Center,
+      ) {
+        Surface(
+          shape = RoundedCornerShape(22.dp),
+          color = ObsidianCard,
+          modifier = Modifier.padding(24.dp),
+        ) {
+          Column(
+            modifier = Modifier.padding(28.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(16.dp),
+          ) {
+            Text(
+              text = session.detail.title,
+              style = MaterialTheme.typography.headlineSmall,
+              color = TheaterSnow,
+              textAlign = TextAlign.Center,
+              maxLines = 2,
+              overflow = TextOverflow.Ellipsis,
+            )
+            Text(
+              text = "เซิร์ฟเวอร์นี้ใช้ระบบเข้ารหัสตัวเล่นผ่านเว็บ แนะนำเปิดเล่นผ่านเบราว์เซอร์ของเครื่อง หรือลองส่งไปเปิดใน VLC / MX Player:",
+              style = MaterialTheme.typography.bodyMedium,
+              color = MaterialTheme.colorScheme.onSurfaceVariant,
+              textAlign = TextAlign.Center,
+            )
+
+            FlowRow(
+              horizontalArrangement = Arrangement.spacedBy(10.dp, Alignment.CenterHorizontally),
+              verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+              val safeExternal = resolved.streamUrl
+              if (safeExternal.startsWith("https://", ignoreCase = true) && SafeUrlValidator.isSafeExternalUrl(safeExternal)) {
+                CinemaActionButton(
+                  text = "เปิดเล่นในเบราว์เซอร์ (แนะนำ)",
+                  icon = Icons.Rounded.OpenInBrowser,
+                  primary = true,
+                  onClick = { ExternalPlayerLauncher.openInBrowser(context, safeExternal) },
+                  modifier = Modifier.testTag("player_open_external_browser"),
+                )
+              }
+              CinemaActionButton(
+                text = "เปิดด้วย VLC",
+                icon = Icons.Rounded.Cast,
+                primary = false,
+                onClick = {
+                  ExternalPlayerLauncher.openInVlc(
+                    context = context,
+                    streamUrl = resolved.streamUrl,
+                    title = "${session.detail.title} (${session.selectedTrack.shortBadge})",
+                    headers = resolved.headers,
+                    isHls = resolved.isHls,
+                  )
+                },
+                modifier = Modifier.testTag("player_choice_vlc"),
+              )
+              CinemaActionButton(
+                text = "เปิดด้วย MX Player",
+                icon = Icons.Rounded.Cast,
+                primary = false,
+                onClick = {
+                  ExternalPlayerLauncher.openInMxPlayer(
+                    context = context,
+                    streamUrl = resolved.streamUrl,
+                    title = "${session.detail.title} (${session.selectedTrack.shortBadge})",
+                    headers = resolved.headers,
+                    isHls = resolved.isHls,
+                  )
+                },
+                modifier = Modifier.testTag("player_choice_mx"),
+              )
+              if (session.detail.sources.size > 1) {
+                val nextServer =
+                  session.detail.sources[
+                    (session.detail.sources.indexOfFirst { it.id == session.currentSource.id } + 1) %
+                      session.detail.sources.size
+                  ]
+                CinemaActionButton(
+                  text = stringResource(R.string.player_switch_server),
+                  icon = Icons.Rounded.Dns,
+                  primary = false,
+                  onClick = { onSwitchSource(nextServer, false) },
+                  modifier = Modifier.testTag("player_choice_switch_server"),
+                )
+              }
+              val alternateTrack =
+                if (session.selectedTrack == AudioTrack.THAI_DUB) AudioTrack.THAI_SUB
+                else AudioTrack.THAI_DUB
+              if (session.detail.availableTracks.contains(alternateTrack)) {
+                CinemaActionButton(
+                  text = "สลับเป็น ${alternateTrack.displayName}",
+                  icon =
+                    if (alternateTrack == AudioTrack.THAI_DUB) Icons.Rounded.RecordVoiceOver
+                    else Icons.Rounded.ClosedCaption,
+                  primary = false,
+                  onClick = { onSwitchAudioTrack(alternateTrack) },
+                  modifier = Modifier.testTag("player_choice_switch_track"),
+                )
+              }
+              CinemaActionButton(
+                text = stringResource(R.string.action_back),
+                icon = Icons.AutoMirrored.Rounded.ArrowBack,
+                primary = false,
+                onClick = { onClose(currentPositionMs, totalDurationMs) },
+                modifier = Modifier.testTag("player_choice_back"),
+              )
+            }
+          }
+        }
+      }
     }
 
     // 3. Loading / Extracting Stream State Overlay
     val showExtractingOverlay =
-      session.isResolving ||
-        (shouldRunSnifferOrEmbed && !session.forceEmbedMode && !snifferTimedOut) ||
-        (useNativeExoPlayer && isBuffering && playerError == null)
+      session.isResolving || (useNativeExoPlayer && isBuffering && activeError == null)
 
     if (showExtractingOverlay) {
       Box(
@@ -489,11 +695,8 @@ fun CinemaPlayerScreen(
           CircularProgressIndicator(color = CinemaCrimson, strokeWidth = 4.dp)
           Text(
             text =
-              when {
-                session.isResolving -> stringResource(R.string.player_extracting)
-                shouldRunSnifferOrEmbed -> stringResource(R.string.player_extracting_sniffer)
-                else -> "กำลังบัฟเฟอร์วิดีโอความคมชัดสูง…"
-              },
+              if (session.isResolving) stringResource(R.string.player_extracting)
+              else "กำลังบัฟเฟอร์วิดีโอความคมชัดสูง…",
             style = MaterialTheme.typography.titleMedium,
             color = TheaterSnow,
             textAlign = TextAlign.Center,
@@ -509,7 +712,6 @@ fun CinemaPlayerScreen(
     }
 
     // 4. Error Banner with instant recovery controls
-    val activeError = playerError ?: session.errorMessage
     if (activeError != null) {
       Box(
         modifier = Modifier.fillMaxSize().background(ObsidianVoid.copy(alpha = 0.88f)),
@@ -531,16 +733,35 @@ fun CinemaPlayerScreen(
               color = TheaterSnow,
               textAlign = TextAlign.Center,
             )
-            Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-              if (!session.forceEmbedMode) {
+            FlowRow(
+              horizontalArrangement = Arrangement.spacedBy(10.dp, Alignment.CenterHorizontally),
+              verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+              val externalUrl = resolved?.streamUrl ?: session.currentSource.embedOrPageUrl
+              val externalHeaders = resolved?.headers ?: mapOf("Referer" to session.currentSource.refererUrl)
+              val externalIsHls = resolved?.isHls == true
+              CinemaActionButton(
+                text = "เปิดด้วย VLC / MX",
+                icon = Icons.Rounded.Cast,
+                primary = true,
+                onClick = {
+                  ExternalPlayerLauncher.openWithChooser(
+                    context = context,
+                    streamUrl = externalUrl,
+                    title = "${session.detail.title} (${session.selectedTrack.shortBadge})",
+                    headers = externalHeaders,
+                    isHls = externalIsHls,
+                  )
+                },
+                modifier = Modifier.testTag("player_error_open_external_player"),
+              )
+              if (externalUrl.startsWith("https://", ignoreCase = true) && SafeUrlValidator.isSafeExternalUrl(externalUrl)) {
                 CinemaActionButton(
-                  text = stringResource(R.string.player_embed_mode),
-                  icon = Icons.Rounded.Shield,
-                  primary = true,
-                  onClick = {
-                    playerError = null
-                    onToggleEmbedMode(true)
-                  },
+                  text = "เปิดในเบราว์เซอร์",
+                  icon = Icons.Rounded.OpenInBrowser,
+                  primary = false,
+                  onClick = { ExternalPlayerLauncher.openInBrowser(context, externalUrl) },
+                  modifier = Modifier.testTag("player_error_open_browser"),
                 )
               }
               if (session.detail.sources.size > 1) {
@@ -592,9 +813,9 @@ fun CinemaPlayerScreen(
       }
     }
 
-    // 6. Netflix / Prime Style Cinema HUD Overlay (D-Pad Focusable)
+    // 6. Netflix / Prime Style Cinema HUD Overlay (Native ExoPlayer)
     AnimatedVisibility(
-      visible = showControls && activeError == null,
+      visible = useNativeExoPlayer && showControls && activeError == null,
       enter = fadeIn(),
       exit = fadeOut(),
       modifier = Modifier.fillMaxSize(),
@@ -611,7 +832,7 @@ fun CinemaPlayerScreen(
               )
             )
       ) {
-        // Top HUD Bar: Back + Title + Track / Ad-Free Badges
+        // Top HUD Bar: Back + Title + Track / Ad-Free Badges + Rotation Toggle
         Row(
           modifier =
             Modifier.fillMaxWidth()
@@ -667,16 +888,39 @@ fun CinemaPlayerScreen(
             }
           }
 
-          // Toggle between ExoPlayer & Ad-Blocked Embed mode if needed
-          if (resolved != null) {
+          Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            if (resolved != null) {
+              CinemaActionButton(
+                text = "VLC / MX",
+                icon = Icons.Rounded.Cast,
+                primary = false,
+                onClick = {
+                  exoPlayer?.pause()
+                  if (currentPositionMs > 0L) {
+                    onSaveProgress(currentPositionMs, totalDurationMs)
+                  }
+                  ExternalPlayerLauncher.openWithChooser(
+                    context = context,
+                    streamUrl = resolved.streamUrl,
+                    title = "${session.detail.title} (${session.selectedTrack.shortBadge})",
+                    headers = resolved.headers,
+                    isHls = resolved.isHls,
+                  )
+                },
+                modifier = Modifier.testTag("player_hud_external_player_button"),
+              )
+            }
             CinemaActionButton(
-              text =
-                if (useNativeExoPlayer) stringResource(R.string.player_embed_mode)
-                else stringResource(R.string.player_native_mode),
-              icon = Icons.Rounded.Shield,
+              text = if (forceLandscapeInPlayer) "หมุนอิสระ" else "แนวนอน",
+              icon = Icons.Rounded.ScreenRotation,
               primary = false,
-              onClick = { onToggleEmbedMode(useNativeExoPlayer) },
-              modifier = Modifier.testTag("player_mode_toggle_button"),
+              onClick = {
+                forceLandscapeInPlayer = !forceLandscapeInPlayer
+                activity?.requestedOrientation =
+                  if (forceLandscapeInPlayer) ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+                  else ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+              },
+              modifier = Modifier.testTag("player_rotate_button"),
             )
           }
         }
@@ -689,10 +933,9 @@ fun CinemaPlayerScreen(
               .padding(horizontal = 24.dp, vertical = 20.dp),
           verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
-          if (useNativeExoPlayer && exoPlayer != null) {
+          if (exoPlayer != null) {
             val safeDuration = totalDurationMs.coerceAtLeast(1L)
             val sliderProgress = (currentPositionMs.toFloat() / safeDuration.toFloat()).coerceIn(0f, 1f)
-
             Row(
               modifier = Modifier.fillMaxWidth(),
               verticalAlignment = Alignment.CenterVertically,
@@ -707,37 +950,37 @@ fun CinemaPlayerScreen(
                 value = sliderProgress,
                 onValueChange = { fraction ->
                   lastInteractionToken++
-                  val seekTarget = (fraction * safeDuration).toLong()
-                  currentPositionMs = seekTarget
-                  exoPlayer.seekTo(seekTarget)
+                  val targetMs = (fraction * safeDuration).toLong()
+                  currentPositionMs = targetMs
+                  exoPlayer.seekTo(targetMs)
                 },
                 colors =
                   SliderDefaults.colors(
                     thumbColor = CinemaCrimson,
                     activeTrackColor = CinemaCrimson,
-                    inactiveTrackColor = Color.White.copy(alpha = 0.28f),
+                    inactiveTrackColor = Color.White.copy(alpha = 0.26f),
                   ),
-                modifier = Modifier.weight(1f).testTag("player_seek_slider"),
+                modifier = Modifier.weight(1f).testTag("player_timeline_slider"),
               )
               Text(
                 text = formatPlaybackTime(totalDurationMs),
                 style = MaterialTheme.typography.labelLarge,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                color = TheaterSnow,
               )
             }
           }
 
-          // Primary Remote Control Row
           Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically,
           ) {
+            // Left playback transport controls
             Row(
               horizontalArrangement = Arrangement.spacedBy(10.dp),
               verticalAlignment = Alignment.CenterVertically,
             ) {
-              if (useNativeExoPlayer && exoPlayer != null) {
+              if (exoPlayer != null) {
                 CinemaActionButton(
                   text = "-10 วิ",
                   icon = Icons.Rounded.Replay10,
@@ -751,7 +994,7 @@ fun CinemaPlayerScreen(
                   modifier = Modifier.testTag("player_rewind_button"),
                 )
                 CinemaActionButton(
-                  text = if (isPlaying) "พักชั่วคราว" else "เล่นต่อ",
+                  text = if (isPlaying) "หยุดชั่วคราว" else "เล่นต่อ",
                   icon = if (isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
                   primary = true,
                   onClick = {
@@ -828,22 +1071,19 @@ fun CinemaPlayerScreen(
                 )
               }
 
-              if (useNativeExoPlayer) {
-                CinemaActionButton(
-                  text = resizeModes[resizeModeIndex].second,
-                  icon = Icons.Rounded.AspectRatio,
-                  primary = false,
-                  onClick = {
-                    lastInteractionToken++
-                    resizeModeIndex = (resizeModeIndex + 1) % resizeModes.size
-                  },
-                  modifier = Modifier.testTag("player_aspect_button"),
-                )
-              }
+              CinemaActionButton(
+                text = resizeModes[resizeModeIndex].second,
+                icon = Icons.Rounded.AspectRatio,
+                primary = false,
+                onClick = {
+                  lastInteractionToken++
+                  resizeModeIndex = (resizeModeIndex + 1) % resizeModes.size
+                },
+                modifier = Modifier.testTag("player_aspect_button"),
+              )
             }
           }
 
-          // Subtle TV Remote hint footer
           Text(
             text = stringResource(R.string.player_remote_hint),
             style = MaterialTheme.typography.labelSmall,
@@ -855,122 +1095,6 @@ fun CinemaPlayerScreen(
       }
     }
   }
-}
-
-/**
- * Sandboxed, Ad-Blocking WebView that:
- * 1) Blocks all ad networks, popups, redirects, and betting banners via AdBlocker.
- * 2) Intercepts live HLS (.m3u8) / MP4 stream network requests and hands them directly to ExoPlayer.
- * 3) Disables file/content access, multiple windows, and JS bridges for defense-in-depth security.
- */
-@SuppressLint("SetJavaScriptEnabled")
-@Composable
-private fun AdFreeStreamWebView(
-  targetUrl: String,
-  refererUrl: String,
-  adBlockEnabled: Boolean,
-  onStreamCaptured: (String, Map<String, String>) -> Unit,
-  modifier: Modifier = Modifier,
-) {
-  val safeUrl = remember(targetUrl) {
-    if (SafeUrlValidator.isSafeExternalUrl(targetUrl)) targetUrl else null
-  }
-  if (safeUrl == null) return
-
-  val capturedOnce = remember(safeUrl) { mutableStateOf(false) }
-
-  AndroidView(
-    factory = { ctx ->
-      WebView(ctx).apply {
-        layoutParams =
-          ViewGroup.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT,
-            ViewGroup.LayoutParams.MATCH_PARENT,
-          )
-        setBackgroundColor(AndroidColor.BLACK)
-
-        settings.apply {
-          javaScriptEnabled = true
-          domStorageEnabled = true
-          mediaPlaybackRequiresUserGesture = false
-          userAgentString = SiteScraperService.DESKTOP_USER_AGENT
-          setSupportMultipleWindows(false)
-          javaScriptCanOpenWindowsAutomatically = false
-          allowFileAccess = false
-          allowContentAccess = false
-          mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
-          loadWithOverviewMode = true
-          useWideViewPort = true
-        }
-
-        CookieManager.getInstance().setAcceptThirdPartyCookies(this, true)
-        webChromeClient = WebChromeClient()
-        webViewClient =
-          object : WebViewClient() {
-            override fun shouldInterceptRequest(
-              view: WebView?,
-              request: WebResourceRequest?,
-            ): WebResourceResponse? {
-              val reqUrl = request?.url?.toString() ?: return null
-              if (adBlockEnabled && AdBlocker.isAdUrl(reqUrl)) {
-                return WebResourceResponse("text/plain", "utf-8", ByteArrayInputStream(ByteArray(0)))
-              }
-              if (!capturedOnce.value && AdBlocker.isLikelyVideoStream(reqUrl)) {
-                capturedOnce.value = true
-                val headers = buildMap {
-                  put("User-Agent", SiteScraperService.DESKTOP_USER_AGENT)
-                  put("Referer", request.requestHeaders["Referer"] ?: safeUrl)
-                  request.requestHeaders["Origin"]?.let { put("Origin", it) }
-                  CookieManager.getInstance().getCookie(reqUrl)?.let { cookie ->
-                    if (cookie.isNotBlank()) put("Cookie", cookie)
-                  }
-                }
-                view?.post { onStreamCaptured(reqUrl, headers) }
-              }
-              return super.shouldInterceptRequest(view, request)
-            }
-
-            override fun shouldOverrideUrlLoading(
-              view: WebView?,
-              request: WebResourceRequest?,
-            ): Boolean {
-              val navUrl = request?.url?.toString() ?: return true
-              // Block popups, redirects to ad domains, or non-https/http schemes
-              if (!SafeUrlValidator.isSafeExternalUrl(navUrl)) return true
-              if (adBlockEnabled && AdBlocker.isAdUrl(navUrl)) return true
-              // Keep navigation strictly within same embed/player host
-              val currentHost = SafeUrlValidator.extractHost(safeUrl)
-              val nextHost = SafeUrlValidator.extractHost(navUrl)
-              return currentHost.isNotEmpty() && nextHost != currentHost && !AdBlocker.isLikelyVideoStream(navUrl)
-            }
-
-            override fun onPageFinished(view: WebView?, url: String?) {
-              super.onPageFinished(view, url)
-              if (adBlockEnabled) {
-                // Inject static, constant CSS-only ad-hiding stylesheet (no untrusted interpolation)
-                val cssEncoded =
-                  android.util.Base64.encodeToString(
-                    AdBlocker.CLEAN_EMBED_CSS.toByteArray(Charsets.UTF_8),
-                    android.util.Base64.NO_WRAP,
-                  )
-                view?.evaluateJavascript(
-                  "(function(){var s=document.createElement('style');s.innerHTML=atob('$cssEncoded');document.head.appendChild(s);})();",
-                  null,
-                )
-              }
-            }
-          }
-
-        loadUrl(safeUrl, mapOf("Referer" to refererUrl))
-      }
-    },
-    onRelease = { webView ->
-      webView.stopLoading()
-      webView.loadUrl("about:blank")
-      webView.destroy()
-    },
-    modifier = modifier,
-  )
 }
 
 private fun formatPlaybackTime(ms: Long): String {

@@ -1,6 +1,8 @@
 package com.example.data.repository
 
 import com.example.data.local.AppPreferences
+import com.example.data.local.SiteProfileDao
+import com.example.data.local.SiteProfileEntity
 import com.example.data.local.UserSettings
 import com.example.data.local.WatchHistoryDao
 import com.example.data.local.WatchHistoryEntity
@@ -11,6 +13,9 @@ import com.example.data.model.MovieDetail
 import com.example.data.model.MovieItem
 import com.example.data.model.ResolvedStream
 import com.example.data.model.VideoServerSource
+import com.example.data.network.AppUpdateCheckResult
+import com.example.data.network.AppUpdateChecker
+import com.example.data.network.SafeUrlValidator
 import com.example.data.network.SiteScraperService
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
@@ -19,8 +24,11 @@ import okhttp3.OkHttpClient
 class CineBeamRepository(
   private val scraperService: SiteScraperService,
   private val watchHistoryDao: WatchHistoryDao,
+  private val siteProfileDao: SiteProfileDao,
   private val preferences: AppPreferences,
 ) {
+  private val updateChecker = AppUpdateChecker(scraperService.okHttpClient)
+
   val okHttpClient: OkHttpClient
     get() = scraperService.okHttpClient
 
@@ -28,6 +36,46 @@ class CineBeamRepository(
   val watchHistoryFlow: Flow<List<WatchHistoryEntity>> = watchHistoryDao.observeWatchHistory()
   val continueWatchingFlow: Flow<List<WatchHistoryEntity>> = watchHistoryDao.observeContinueWatching()
   val favoritesFlow: Flow<List<WatchHistoryEntity>> = watchHistoryDao.observeFavorites()
+  val siteProfilesFlow: Flow<List<SiteProfileEntity>> = siteProfileDao.observeProfiles()
+
+  suspend fun ensureDefaultProfilesSeeded() {
+    val existingCount = siteProfileDao.countProfiles()
+    if (existingCount == 0) {
+      siteProfileDao.upsertAll(SiteProfileEntity.DEFAULT_PROFILES)
+    } else {
+      // Ensure any newly added built-in profiles are present without overwriting custom ones
+      SiteProfileEntity.DEFAULT_PROFILES.forEach { profile ->
+        if (siteProfileDao.getById(profile.id) == null) {
+          siteProfileDao.upsert(profile)
+        }
+      }
+    }
+  }
+
+  suspend fun selectSiteProfile(profile: SiteProfileEntity) {
+    preferences.selectActiveProfile(profile.id, profile.baseUrl)
+  }
+
+  suspend fun addCustomSiteProfile(name: String, rawUrl: String, badgeLabel: String = "กำหนดเอง"): SiteProfileEntity? {
+    val cleanName = name.trim()
+    val cleanUrl = SafeUrlValidator.normalizeBaseUrl(rawUrl)
+    if (cleanName.isBlank() || !SafeUrlValidator.isSafeExternalUrl(cleanUrl)) return null
+    val profile =
+      SiteProfileEntity(
+        id = "custom_${System.currentTimeMillis()}",
+        name = cleanName,
+        baseUrl = cleanUrl,
+        badgeLabel = badgeLabel.ifBlank { "กำหนดเอง" },
+        isBuiltIn = false,
+        sortOrder = 100,
+      )
+    siteProfileDao.upsert(profile)
+    return profile
+  }
+
+  suspend fun deleteCustomSiteProfile(profileId: String) {
+    siteProfileDao.deleteCustomProfile(profileId)
+  }
 
   fun observeHistoryItem(movieUrl: String): Flow<WatchHistoryEntity?> =
     watchHistoryDao.observeByUrl(movieUrl)
@@ -103,11 +151,43 @@ class CineBeamRepository(
         sourceUrl = existing?.sourceUrl ?: detail.sources.firstOrNull()?.embedOrPageUrl.orEmpty(),
         positionMs = existing?.positionMs ?: 0L,
         durationMs = existing?.durationMs ?: 0L,
+        lastWatchedAt = existing?.lastWatchedAt ?: System.currentTimeMillis(),
+        isFavorite = newFav,
+      )
+    )
+    return newFav
+  }
+
+  suspend fun toggleFavoriteFromMovieItem(movie: MovieItem): Boolean {
+    val existing = watchHistoryDao.getByUrl(movie.url)
+    val newFav = !(existing?.isFavorite ?: false)
+    watchHistoryDao.upsert(
+      WatchHistoryEntity(
+        movieUrl = movie.url,
+        title = movie.title,
+        thumbnailUrl = movie.thumbnailUrl,
+        backdropUrl = movie.thumbnailUrl,
+        categoryName = movie.categoryName,
+        quality = movie.quality.ifBlank { "HD" },
+        audioTrack = existing?.audioTrack ?: AudioTrack.detectFromText("${movie.title} ${movie.audioLabel}").name,
+        episodeLabel = existing?.episodeLabel ?: movie.episodeBadge.ifBlank { "เต็มเรื่อง" },
+        sourceUrl = existing?.sourceUrl.orEmpty(),
+        positionMs = existing?.positionMs ?: 0L,
+        durationMs = existing?.durationMs ?: 0L,
         lastWatchedAt = existing?.lastWatchedAt ?: 0L,
         isFavorite = newFav,
       )
     )
     return newFav
+  }
+
+  suspend fun removeFavorite(movieUrl: String) {
+    val existing = watchHistoryDao.getByUrl(movieUrl) ?: return
+    if (existing.positionMs <= 0L && existing.lastWatchedAt <= 0L) {
+      watchHistoryDao.deleteByUrl(movieUrl)
+    } else {
+      watchHistoryDao.upsert(existing.copy(isFavorite = false))
+    }
   }
 
   suspend fun removeHistoryItem(movieUrl: String) {
@@ -120,10 +200,15 @@ class CineBeamRepository(
   }
 
   suspend fun saveSettings(
-    baseUrl: String,
     preferredAudio: AudioTrack,
     adBlockEnabled: Boolean,
+    updateFeedUrl: String,
+    preferredPlayer: com.example.data.local.ExternalPlayerPreference,
   ) {
-    preferences.saveSettings(baseUrl, preferredAudio, adBlockEnabled)
+    preferences.saveSettings(preferredAudio, adBlockEnabled, updateFeedUrl, preferredPlayer)
+  }
+
+  suspend fun checkForAppUpdate(feedUrl: String): AppUpdateCheckResult {
+    return updateChecker.checkForUpdate(feedUrl)
   }
 }

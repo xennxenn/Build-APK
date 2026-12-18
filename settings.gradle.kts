@@ -22,6 +22,6 @@ dependencyResolutionManagement {
   }
 }
 
-rootProject.name = "CineBeam TV"
+rootProject.name = "DooTV"
 
 include(":app")

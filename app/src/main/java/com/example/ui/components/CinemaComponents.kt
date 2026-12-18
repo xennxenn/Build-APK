@@ -30,6 +30,8 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.Favorite
+import androidx.compose.material.icons.rounded.FavoriteBorder
 import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Star
@@ -446,6 +448,8 @@ fun CinemaHeroBillboard(
   onViewDetail: () -> Unit,
   modifier: Modifier = Modifier,
   isWideLayout: Boolean = true,
+  isFavorite: Boolean = false,
+  onToggleFavorite: (() -> Unit)? = null,
 ) {
   val heroHeight = if (isWideLayout) 300.dp else 260.dp
   Box(
@@ -551,7 +555,7 @@ fun CinemaHeroBillboard(
 
       Spacer(modifier = Modifier.height(4.dp))
 
-      Row(horizontalArrangement = Arrangement.spacedBy(14.dp)) {
+      Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
         CinemaActionButton(
           text = stringResource(R.string.hero_play_now),
           icon = Icons.Rounded.PlayArrow,
@@ -566,6 +570,18 @@ fun CinemaHeroBillboard(
           onClick = onViewDetail,
           modifier = Modifier.testTag("hero_detail_button"),
         )
+        if (onToggleFavorite != null) {
+          CinemaActionButton(
+            text =
+              if (isFavorite) stringResource(R.string.detail_remove_favorite)
+              else stringResource(R.string.detail_add_favorite),
+            icon = if (isFavorite) Icons.Rounded.Favorite else Icons.Rounded.FavoriteBorder,
+            primary = false,
+            selected = isFavorite,
+            onClick = onToggleFavorite,
+            modifier = Modifier.testTag("hero_favorite_button"),
+          )
+        }
       }
     }
   }

@@ -1,8 +1,12 @@
 package com.example.ui.screens
 
+import android.content.Intent
+import android.net.Uri
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -10,16 +14,22 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Check
+import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.ClosedCaption
+import androidx.compose.material.icons.rounded.Language
+import androidx.compose.material.icons.rounded.OpenInBrowser
+import androidx.compose.material.icons.rounded.PlayCircleOutline
 import androidx.compose.material.icons.rounded.RecordVoiceOver
-import androidx.compose.material.icons.rounded.RestartAlt
 import androidx.compose.material.icons.rounded.SettingsRemote
 import androidx.compose.material.icons.rounded.Shield
+import androidx.compose.material.icons.rounded.SystemUpdate
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
@@ -36,34 +46,50 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import com.example.BuildConfig
 import com.example.R
+import com.example.data.local.ExternalPlayerPreference
+import com.example.data.local.SiteProfileEntity
 import com.example.data.local.UserSettings
 import com.example.data.model.AudioTrack
+import com.example.data.network.AppUpdateCheckResult
 import com.example.data.network.SafeUrlValidator
 import com.example.ui.components.CinemaActionButton
+import com.example.ui.components.CinemaBadge
+import com.example.ui.components.CinemaFilterChip
 import com.example.ui.theme.CinemaCrimson
 import com.example.ui.theme.EmeraldLive
 import com.example.ui.theme.FocusRingWhite
 import com.example.ui.theme.ObsidianCard
 import com.example.ui.theme.ObsidianOutline
+import com.example.ui.theme.ObsidianVoid
 import com.example.ui.theme.ProjectorGold
+import com.example.ui.theme.SapphireAccent
 import com.example.ui.theme.TheaterSnow
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun SettingsScreen(
   settings: UserSettings,
+  activeProfile: SiteProfileEntity?,
+  updateCheckState: AppUpdateCheckResult,
   isWideLayout: Boolean,
-  onSaveSettings: (String, AudioTrack, Boolean) -> Unit,
+  onSaveSettings: (AudioTrack, Boolean, String, ExternalPlayerPreference) -> Unit,
+  onCheckUpdate: (String) -> Unit,
+  onOpenProfiles: () -> Unit,
   modifier: Modifier = Modifier,
 ) {
+  val context = LocalContext.current
   val horizontalPad = if (isWideLayout) 28.dp else 16.dp
-  var baseUrlInput by remember(settings.baseUrl) { mutableStateOf(settings.baseUrl) }
   var selectedAudio by remember(settings.preferredAudioTrack) { mutableStateOf(settings.preferredAudioTrack) }
   var adBlockEnabled by remember(settings.adBlockEnabled) { mutableStateOf(settings.adBlockEnabled) }
+  var updateFeedUrlInput by remember(settings.updateFeedUrl) { mutableStateOf(settings.updateFeedUrl) }
+  var selectedPlayer by remember(settings.preferredPlayer) { mutableStateOf(settings.preferredPlayer) }
   var savedMessage by remember { mutableStateOf(false) }
 
   LazyColumn(
@@ -79,24 +105,96 @@ fun SettingsScreen(
       )
     }
 
-    // Source URL card
+    // Active Site Profile Summary
     item {
       SettingsCard(modifier = Modifier.widthIn(max = 780.dp)) {
+        Row(
+          modifier = Modifier.fillMaxWidth(),
+          horizontalArrangement = Arrangement.SpaceBetween,
+          verticalAlignment = Alignment.CenterVertically,
+        ) {
+          Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Row(
+              horizontalArrangement = Arrangement.spacedBy(8.dp),
+              verticalAlignment = Alignment.CenterVertically,
+            ) {
+              Icon(
+                imageVector = Icons.Rounded.Language,
+                contentDescription = null,
+                tint = ProjectorGold,
+              )
+              Text(
+                text = "โปรไฟล์เว็บไซต์ที่กำลังใช้งาน",
+                style = MaterialTheme.typography.titleMedium,
+                color = TheaterSnow,
+              )
+            }
+            Text(
+              text =
+                if (activeProfile != null) "${activeProfile.name} (${activeProfile.baseUrl})"
+                else settings.baseUrl,
+              style = MaterialTheme.typography.bodySmall,
+              color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+          }
+          CinemaActionButton(
+            text = "สลับ / เพิ่มเว็บ",
+            icon = Icons.Rounded.Language,
+            primary = false,
+            onClick = onOpenProfiles,
+            modifier = Modifier.testTag("settings_open_profiles_button"),
+          )
+        }
+      }
+    }
+
+    // In-App Version Update Checker (Play-compliant HTTPS release checker)
+    item {
+      SettingsCard(modifier = Modifier.widthIn(max = 780.dp)) {
+        Row(
+          modifier = Modifier.fillMaxWidth(),
+          horizontalArrangement = Arrangement.SpaceBetween,
+          verticalAlignment = Alignment.CenterVertically,
+        ) {
+          Row(
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+          ) {
+            Icon(
+              imageVector = Icons.Rounded.SystemUpdate,
+              contentDescription = null,
+              tint = SapphireAccent,
+            )
+            Text(
+              text = stringResource(R.string.update_section_title),
+              style = MaterialTheme.typography.titleMedium,
+              color = TheaterSnow,
+            )
+          }
+          CinemaBadge(
+            text = "v${BuildConfig.VERSION_NAME} (Build ${BuildConfig.VERSION_CODE})",
+            containerColor = SapphireAccent.copy(alpha = 0.22f),
+            contentColor = SapphireAccent,
+          )
+        }
+
         Text(
-          text = stringResource(R.string.settings_base_url_label),
-          style = MaterialTheme.typography.titleMedium,
-          color = TheaterSnow,
-        )
-        Text(
-          text = "ระบบจะดึงหมวดหมู่ รายชื่อหนัง รูปปก และวิดีโอจากโดเมนนี้แบบเรียลไทม์ (รองรับเฉพาะ HTTPS เพื่อความปลอดภัย)",
+          text = stringResource(R.string.update_url_label),
           style = MaterialTheme.typography.bodySmall,
           color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
+
         OutlinedTextField(
-          value = baseUrlInput,
+          value = updateFeedUrlInput,
           onValueChange = {
-            baseUrlInput = it
+            updateFeedUrlInput = it
             savedMessage = false
+          },
+          placeholder = {
+            Text(
+              text = "https://api.github.com/repos/username/DooTV/releases/latest",
+              style = MaterialTheme.typography.bodySmall,
+            )
           },
           singleLine = true,
           shape = RoundedCornerShape(12.dp),
@@ -108,19 +206,155 @@ fun SettingsScreen(
               unfocusedTextColor = TheaterSnow,
               cursorColor = CinemaCrimson,
             ),
-          modifier = Modifier.fillMaxWidth().testTag("settings_url_input"),
+          modifier = Modifier.fillMaxWidth().testTag("settings_update_url_input"),
         )
-        Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+
+        Row(
+          horizontalArrangement = Arrangement.spacedBy(12.dp),
+          verticalAlignment = Alignment.CenterVertically,
+        ) {
           CinemaActionButton(
-            text = stringResource(R.string.settings_reset_url),
-            icon = Icons.Rounded.RestartAlt,
+            text = stringResource(R.string.update_check_button),
+            icon = Icons.Rounded.SystemUpdate,
             primary = false,
             onClick = {
-              baseUrlInput = SafeUrlValidator.DEFAULT_BASE_URL
-              savedMessage = false
+              onSaveSettings(selectedAudio, adBlockEnabled, updateFeedUrlInput, selectedPlayer)
+              onCheckUpdate(updateFeedUrlInput)
             },
-            modifier = Modifier.testTag("settings_reset_url_button"),
+            modifier = Modifier.testTag("settings_check_update_button"),
           )
+
+          if (updateCheckState is AppUpdateCheckResult.Checking) {
+            CircularProgressIndicator(
+              color = SapphireAccent,
+              strokeWidth = 3.dp,
+              modifier = Modifier.size(24.dp),
+            )
+          }
+        }
+
+        when (updateCheckState) {
+          is AppUpdateCheckResult.Idle -> Unit
+          is AppUpdateCheckResult.Checking -> {
+            Text(
+              text = "กำลังตรวจสอบเวอร์ชันล่าสุดผ่าน HTTPS…",
+              style = MaterialTheme.typography.bodySmall,
+              color = SapphireAccent,
+            )
+          }
+
+          is AppUpdateCheckResult.UpToDate -> {
+            Row(
+              horizontalArrangement = Arrangement.spacedBy(8.dp),
+              verticalAlignment = Alignment.CenterVertically,
+            ) {
+              Icon(
+                imageVector = Icons.Rounded.CheckCircle,
+                contentDescription = null,
+                tint = EmeraldLive,
+                modifier = Modifier.size(20.dp),
+              )
+              Text(
+                text = "คุณกำลังใช้งาน DooTV เวอร์ชันล่าสุดแล้ว (v${updateCheckState.currentVersion})",
+                style = MaterialTheme.typography.bodyMedium,
+                color = EmeraldLive,
+              )
+            }
+          }
+
+          is AppUpdateCheckResult.UpdateAvailable -> {
+            Surface(
+              shape = RoundedCornerShape(12.dp),
+              color = EmeraldLive.copy(alpha = 0.14f),
+              border = BorderStroke(1.dp, EmeraldLive.copy(alpha = 0.45f)),
+              modifier = Modifier.fillMaxWidth(),
+            ) {
+              Column(
+                modifier = Modifier.padding(14.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+              ) {
+                Text(
+                  text = "พบเวอร์ชันใหม่: v${updateCheckState.latestVersionName}",
+                  style = MaterialTheme.typography.titleMedium,
+                  color = EmeraldLive,
+                  fontWeight = FontWeight.Bold,
+                )
+                if (updateCheckState.releaseNotes.isNotBlank()) {
+                  Text(
+                    text = updateCheckState.releaseNotes,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = TheaterSnow,
+                  )
+                }
+                CinemaActionButton(
+                  text = stringResource(R.string.update_open_download),
+                  icon = Icons.Rounded.OpenInBrowser,
+                  primary = true,
+                  onClick = {
+                    val url = updateCheckState.downloadUrl
+                    if (url.startsWith("https://", ignoreCase = true) && SafeUrlValidator.isSafeExternalUrl(url)) {
+                      runCatching {
+                        val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url))
+                        context.startActivity(intent)
+                      }
+                    }
+                  },
+                  modifier = Modifier.testTag("settings_download_update_button"),
+                )
+              }
+            }
+          }
+
+          is AppUpdateCheckResult.Error -> {
+            Text(
+              text = updateCheckState.message,
+              style = MaterialTheme.typography.bodySmall,
+              color = CinemaCrimson,
+            )
+          }
+        }
+      }
+    }
+
+    // Default Video Player (Internal ExoPlayer / VLC / MX Player / External App Chooser)
+    item {
+      SettingsCard(modifier = Modifier.widthIn(max = 780.dp)) {
+        Row(
+          horizontalArrangement = Arrangement.spacedBy(10.dp),
+          verticalAlignment = Alignment.CenterVertically,
+        ) {
+          Icon(
+            imageVector = Icons.Rounded.PlayCircleOutline,
+            contentDescription = null,
+            tint = ProjectorGold,
+          )
+          Text(
+            text = "ตัวเล่นวิดีโอเริ่มต้น (รองรับ VLC / MX Player)",
+            style = MaterialTheme.typography.titleMedium,
+            color = TheaterSnow,
+          )
+        }
+        Text(
+          text = "เลือกเล่นในแอปด้วย ExoPlayer หรือส่งลิงก์สตรีมไปเปิดใน VLC, MX Player หรือแอปเล่นวิดีโออื่นที่ติดตั้งไว้ในเครื่องโดยอัตโนมัติ",
+          style = MaterialTheme.typography.bodySmall,
+          color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        FlowRow(
+          horizontalArrangement = Arrangement.spacedBy(10.dp),
+          verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+          ExternalPlayerPreference.entries.forEach { pref ->
+            CinemaFilterChip(
+              label = pref.displayName,
+              selected = selectedPlayer == pref,
+              accentColor = CinemaCrimson,
+              onClick = {
+                selectedPlayer = pref
+                savedMessage = false
+              },
+              modifier = Modifier.testTag("settings_player_${pref.name}"),
+            )
+          }
         }
       }
     }
@@ -219,7 +453,7 @@ fun SettingsScreen(
           icon = Icons.Rounded.Check,
           primary = true,
           onClick = {
-            onSaveSettings(baseUrlInput, selectedAudio, adBlockEnabled)
+            onSaveSettings(selectedAudio, adBlockEnabled, updateFeedUrlInput, selectedPlayer)
             savedMessage = true
           },
           modifier = Modifier.testTag("settings_save_button"),
@@ -234,7 +468,7 @@ fun SettingsScreen(
       }
     }
 
-    // TV / Projector Remote Control Guide
+    // TV / Projector Remote Control & Phone Rotation Guide
     item {
       SettingsCard(modifier = Modifier.widthIn(max = 780.dp)) {
         Row(
@@ -253,10 +487,9 @@ fun SettingsScreen(
           )
         }
         Spacer(modifier = Modifier.height(4.dp))
-        RemoteKeyRow("ปุ่มทิศทาง ซ้าย / ขวา", "เลื่อนเลือกหนัง • ในหน้าเล่นวิดีโอใช้กรอถอยหลัง/เดินหน้า 10 วินาที")
-        RemoteKeyRow("ปุ่ม OK / Enter", "เปิดดูรายละเอียด • ในหน้าเล่นวิดีโอใช้เล่น/หยุดชั่วคราว")
-        RemoteKeyRow("ปุ่มทิศทาง บน / ล่าง", "เลื่อนแถบหมวดหมู่ • ในหน้าเล่นวิดีโอใช้เปิดเมนูสลับพากย์ไทย/ซับไทย และเปลี่ยนตอน")
-        RemoteKeyRow("ปุ่ม กลับ (Back)", "ปิดแผงควบคุม และบันทึกเวลาที่รับชมค้างไว้โดยอัตโนมัติ")
+        RemoteKeyRow("รีโมท TV / โปรเจคเตอร์", "เลื่อนซ้ายเพื่อเปิดแถบเมนูและหมวดหมู่ • ปุ่ม ซ้าย/ขวา ในหน้าเล่นวิดีโอเพื่อกรอ 10 วิ • OK เล่น/หยุด")
+        RemoteKeyRow("โทรศัพท์มือถือ & แท็บเล็ต", "รองรับการหมุนหน้าจอแนวตั้ง/แนวนอนอัตโนมัติ แตะปุ่มเมนูมุมซ้ายบนเพื่อเปิดแถบหมวดหมู่ด้านข้าง")
+        RemoteKeyRow("ปุ่ม กลับ (Back)", "ย้อนกลับหน้าก่อนหน้า และบันทึกเวลาที่รับชมค้างไว้ให้อัตโนมัติ")
       }
     }
   }
@@ -293,7 +526,7 @@ private fun RemoteKeyRow(keyName: String, description: String) {
       style = MaterialTheme.typography.labelLarge,
       color = ProjectorGold,
       fontWeight = FontWeight.SemiBold,
-      modifier = Modifier.widthIn(min = 160.dp),
+      modifier = Modifier.widthIn(min = 150.dp),
     )
     Text(
       text = description,

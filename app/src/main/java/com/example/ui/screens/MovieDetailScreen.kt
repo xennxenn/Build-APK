@@ -24,9 +24,9 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
-import androidx.compose.material.icons.rounded.Bookmark
-import androidx.compose.material.icons.rounded.BookmarkBorder
 import androidx.compose.material.icons.rounded.ClosedCaption
+import androidx.compose.material.icons.rounded.Favorite
+import androidx.compose.material.icons.rounded.FavoriteBorder
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.RecordVoiceOver
 import androidx.compose.material.icons.rounded.Refresh
@@ -492,7 +492,7 @@ private fun DetailMetaAndActions(
         text =
           if (isFav) stringResource(R.string.detail_remove_favorite)
           else stringResource(R.string.detail_add_favorite),
-        icon = if (isFav) Icons.Rounded.Bookmark else Icons.Rounded.BookmarkBorder,
+        icon = if (isFav) Icons.Rounded.Favorite else Icons.Rounded.FavoriteBorder,
         primary = false,
         selected = isFav,
         onClick = { onToggleFavorite(detail) },

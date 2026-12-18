@@ -22,6 +22,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Language
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.WifiOff
 import androidx.compose.material3.CircularProgressIndicator
@@ -44,15 +45,16 @@ import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.R
+import com.example.data.local.SiteProfileEntity
 import com.example.data.local.WatchHistoryEntity
 import com.example.data.model.HomeCatalog
 import com.example.data.model.MovieItem
 import com.example.data.model.SiteCategory
 import com.example.data.network.SafeUrlValidator
 import com.example.ui.components.CinemaActionButton
-import com.example.ui.components.CinemaFilterChip
 import com.example.ui.components.CinemaHeroBillboard
 import com.example.ui.components.CinemaPosterCard
 import com.example.ui.components.ContinueWatchingCard
@@ -60,7 +62,6 @@ import com.example.ui.components.SectionHeaderRow
 import com.example.ui.theme.CinemaCrimson
 import com.example.ui.theme.EmeraldLive
 import com.example.ui.theme.ObsidianCard
-import com.example.ui.theme.ObsidianSurface
 import com.example.ui.theme.ProjectorGold
 import com.example.ui.theme.TheaterSnow
 import com.example.ui.viewmodel.UiLoadState
@@ -69,15 +70,18 @@ import kotlinx.coroutines.delay
 @Composable
 fun HomeScreen(
   homeState: UiLoadState<HomeCatalog>,
+  activeProfile: SiteProfileEntity?,
   continueWatching: List<WatchHistoryEntity>,
   favorites: List<WatchHistoryEntity>,
   isWideLayout: Boolean,
   onRefresh: () -> Unit,
   onMovieClick: (MovieItem) -> Unit,
   onQuickPlayClick: (MovieItem) -> Unit,
+  onToggleFavorite: (MovieItem) -> Unit,
   onResumeHistory: (WatchHistoryEntity) -> Unit,
   onCategoryClick: (SiteCategory) -> Unit,
-  onOpenSettings: () -> Unit,
+  onOpenProfiles: () -> Unit,
+  onOpenFavorites: () -> Unit,
   modifier: Modifier = Modifier,
 ) {
   val horizontalPad = if (isWideLayout) 28.dp else 16.dp
@@ -92,9 +96,12 @@ fun HomeScreen(
         ) {
           CircularProgressIndicator(color = CinemaCrimson, strokeWidth = 4.dp)
           Text(
-            text = stringResource(R.string.status_loading_catalog),
+            text =
+              if (activeProfile != null) "กำลังเชื่อมต่อ ${activeProfile.name}…"
+              else stringResource(R.string.status_loading_catalog),
             style = MaterialTheme.typography.titleMedium,
             color = TheaterSnow,
+            textAlign = TextAlign.Center,
           )
         }
       }
@@ -134,11 +141,11 @@ fun HomeScreen(
               modifier = Modifier.testTag("home_retry_button"),
             )
             CinemaActionButton(
-              text = stringResource(R.string.nav_settings),
-              icon = null,
+              text = stringResource(R.string.nav_profiles),
+              icon = Icons.Rounded.Language,
               primary = false,
-              onClick = onOpenSettings,
-              modifier = Modifier.testTag("home_error_settings_button"),
+              onClick = onOpenProfiles,
+              modifier = Modifier.testTag("home_error_profiles_button"),
             )
           }
 
@@ -168,7 +175,6 @@ fun HomeScreen(
       val catalog = homeState.data
       var heroIndex by remember(catalog.featured) { mutableIntStateOf(0) }
 
-      // Gently auto-rotate hero billboard every 9 seconds when multiple featured titles exist
       LaunchedEffect(catalog.featured) {
         if (catalog.featured.size > 1) {
           while (true) {
@@ -183,7 +189,7 @@ fun HomeScreen(
         contentPadding = PaddingValues(top = 16.dp, bottom = 40.dp),
         verticalArrangement = Arrangement.spacedBy(26.dp),
       ) {
-        // Brand & Live Source Status Bar
+        // Brand & Active Site Profile Header
         item(key = "home_header") {
           Row(
             modifier = Modifier.fillMaxWidth().padding(horizontal = horizontalPad),
@@ -193,18 +199,23 @@ fun HomeScreen(
             Row(
               verticalAlignment = Alignment.CenterVertically,
               horizontalArrangement = Arrangement.spacedBy(12.dp),
+              modifier = Modifier.weight(1f),
             ) {
-              Image(
-                painter = painterResource(id = R.drawable.ic_cinebeam_mark),
-                contentDescription = stringResource(R.string.app_name),
-                modifier = Modifier.size(38.dp).clip(RoundedCornerShape(10.dp)),
-              )
+              if (isWideLayout) {
+                Image(
+                  painter = painterResource(id = R.drawable.ic_cinebeam_mark),
+                  contentDescription = stringResource(R.string.app_name),
+                  modifier = Modifier.size(38.dp).clip(RoundedCornerShape(10.dp)),
+                )
+              }
               Column {
                 Text(
-                  text = stringResource(R.string.app_name),
+                  text = activeProfile?.name ?: stringResource(R.string.app_name),
                   style = MaterialTheme.typography.titleLarge,
                   color = TheaterSnow,
                   fontWeight = FontWeight.Bold,
+                  maxLines = 1,
+                  overflow = TextOverflow.Ellipsis,
                 )
                 Row(
                   verticalAlignment = Alignment.CenterVertically,
@@ -219,25 +230,39 @@ fun HomeScreen(
                       "${stringResource(R.string.status_live_connected)} • ${SafeUrlValidator.extractHost(catalog.baseUrl)}",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
                   )
                 }
               }
             }
 
-            CinemaActionButton(
-              text = stringResource(R.string.action_refresh),
-              icon = Icons.Rounded.Refresh,
-              primary = false,
-              onClick = onRefresh,
-              modifier = Modifier.testTag("home_refresh_button"),
-            )
+            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+              if (isWideLayout) {
+                CinemaActionButton(
+                  text = stringResource(R.string.nav_profiles),
+                  icon = Icons.Rounded.Language,
+                  primary = false,
+                  onClick = onOpenProfiles,
+                  modifier = Modifier.testTag("home_switch_profile_button"),
+                )
+              }
+              CinemaActionButton(
+                text = stringResource(R.string.action_refresh),
+                icon = Icons.Rounded.Refresh,
+                primary = false,
+                onClick = onRefresh,
+                modifier = Modifier.testTag("home_refresh_button"),
+              )
+            }
           }
         }
 
-        // Hero Billboard
+        // Hero Billboard with Quick Favorite Heart Toggle
         if (catalog.featured.isNotEmpty()) {
           item(key = "hero_billboard") {
             val activeHero = catalog.featured[heroIndex.coerceIn(0, catalog.featured.lastIndex)]
+            val isHeroFavorite = favorites.any { it.movieUrl == activeHero.url }
             Column(
               modifier = Modifier.padding(horizontal = horizontalPad),
               verticalArrangement = Arrangement.spacedBy(12.dp),
@@ -247,6 +272,8 @@ fun HomeScreen(
                 onPlayNow = { onQuickPlayClick(activeHero) },
                 onViewDetail = { onMovieClick(activeHero) },
                 isWideLayout = isWideLayout,
+                isFavorite = isHeroFavorite,
+                onToggleFavorite = { onToggleFavorite(activeHero) },
               )
 
               if (catalog.featured.size > 1) {
@@ -270,25 +297,6 @@ fun HomeScreen(
                     )
                   }
                 }
-              }
-            }
-          }
-        }
-
-        // Website Categories Quick Strip
-        if (catalog.categories.isNotEmpty()) {
-          item(key = "category_strip") {
-            LazyRow(
-              contentPadding = PaddingValues(horizontal = horizontalPad),
-              horizontalArrangement = Arrangement.spacedBy(10.dp),
-            ) {
-              items(catalog.categories, key = { it.url }) { category ->
-                CinemaFilterChip(
-                  label = category.name,
-                  selected = false,
-                  onClick = { onCategoryClick(category) },
-                  modifier = Modifier.testTag("home_cat_${category.id}"),
-                )
               }
             }
           }
@@ -324,6 +332,8 @@ fun HomeScreen(
             Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
               SectionHeaderRow(
                 title = stringResource(R.string.section_favorites),
+                actionLabel = "ดูทั้งหมด",
+                onActionClick = onOpenFavorites,
                 contentPadding = PaddingValues(horizontal = horizontalPad),
               )
               LazyRow(
@@ -342,7 +352,7 @@ fun HomeScreen(
           }
         }
 
-        // Real-time Category Carousels from 123-hdr.com
+        // Real-time Content Carousels from Active Site Profile (Categories live exclusively on the side)
         items(catalog.sections, key = { "${it.category.id}_${it.category.name}" }) { section ->
           Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
             SectionHeaderRow(
@@ -394,7 +404,7 @@ fun HomeScreen(
                   color = ProjectorGold,
                 )
                 Text(
-                  text = "คุณสามารถเลือกหมวดหมู่ด้านบน กดรีเฟรช หรือเปลี่ยนโดเมนสำรองในการตั้งค่า",
+                  text = "คุณสามารถเลือกหมวดหมู่จากแถบด้านข้าง กดรีเฟรช หรือสลับโปรไฟล์เว็บไซต์อื่นได้ทันที",
                   style = MaterialTheme.typography.bodyMedium,
                   color = MaterialTheme.colorScheme.onSurfaceVariant,
                   textAlign = TextAlign.Center,

@@ -5,6 +5,7 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.data.local.AppDatabase
 import com.example.data.local.AppPreferences
+import com.example.data.local.SiteProfileEntity
 import com.example.data.local.UserSettings
 import com.example.data.local.WatchHistoryEntity
 import com.example.data.model.AudioTrack
@@ -14,6 +15,7 @@ import com.example.data.model.MovieItem
 import com.example.data.model.ResolvedStream
 import com.example.data.model.SiteCategory
 import com.example.data.model.VideoServerSource
+import com.example.data.network.AppUpdateCheckResult
 import com.example.data.network.SiteScraperService
 import com.example.data.repository.CineBeamRepository
 import kotlinx.coroutines.Job
@@ -28,9 +30,11 @@ import okhttp3.OkHttpClient
 
 enum class PrimaryTab {
   HOME,
-  CATEGORIES,
+  CATEGORY_VIEW,
   SEARCH,
+  FAVORITES,
   HISTORY,
+  PROFILES,
   SETTINGS,
 }
 
@@ -80,6 +84,7 @@ class CineBeamViewModel(application: Application) : AndroidViewModel(application
     CineBeamRepository(
       scraperService = scraperService,
       watchHistoryDao = database.watchHistoryDao(),
+      siteProfileDao = database.siteProfileDao(),
       preferences = preferences,
     )
 
@@ -91,6 +96,13 @@ class CineBeamViewModel(application: Application) : AndroidViewModel(application
       scope = viewModelScope,
       started = SharingStarted.WhileSubscribed(5_000),
       initialValue = UserSettings(),
+    )
+
+  val siteProfiles: StateFlow<List<SiteProfileEntity>> =
+    repository.siteProfilesFlow.stateIn(
+      scope = viewModelScope,
+      started = SharingStarted.WhileSubscribed(5_000),
+      initialValue = SiteProfileEntity.DEFAULT_PROFILES,
     )
 
   val watchHistory: StateFlow<List<WatchHistoryEntity>> =
@@ -141,6 +153,9 @@ class CineBeamViewModel(application: Application) : AndroidViewModel(application
   private val _playerSession = MutableStateFlow<PlayerSession?>(null)
   val playerSession: StateFlow<PlayerSession?> = _playerSession.asStateFlow()
 
+  private val _updateCheckState = MutableStateFlow<AppUpdateCheckResult>(AppUpdateCheckResult.Idle)
+  val updateCheckState: StateFlow<AppUpdateCheckResult> = _updateCheckState.asStateFlow()
+
   private var homeJob: Job? = null
   private var categoryJob: Job? = null
   private var detailJob: Job? = null
@@ -148,14 +163,43 @@ class CineBeamViewModel(application: Application) : AndroidViewModel(application
   private var historyObserverJob: Job? = null
 
   init {
+    viewModelScope.launch {
+      repository.ensureDefaultProfilesSeeded()
+    }
     refreshHomeCatalog()
   }
 
   fun selectTab(tab: PrimaryTab) {
     _currentTab.value = tab
-    if (tab == PrimaryTab.CATEGORIES && _categoryState.value.selectedCategory == null) {
-      val categories = (_homeState.value as? UiLoadState.Success)?.data?.categories.orEmpty()
-      categories.firstOrNull()?.let { openCategory(it, switchTab = false) }
+  }
+
+  fun selectSiteProfile(profile: SiteProfileEntity) {
+    viewModelScope.launch {
+      repository.selectSiteProfile(profile)
+      _categoryState.value = CategoryBrowseState()
+      _searchState.value = SearchUiState()
+      _currentTab.value = PrimaryTab.HOME
+      refreshHomeCatalog(profile.baseUrl)
+    }
+  }
+
+  fun addCustomSiteProfile(name: String, rawUrl: String, badgeLabel: String) {
+    viewModelScope.launch {
+      val created = repository.addCustomSiteProfile(name, rawUrl, badgeLabel)
+      if (created != null) {
+        selectSiteProfile(created)
+      }
+    }
+  }
+
+  fun deleteCustomSiteProfile(profile: SiteProfileEntity) {
+    viewModelScope.launch {
+      val wasActive = settings.value.activeProfileId == profile.id
+      repository.deleteCustomSiteProfile(profile.id)
+      if (wasActive) {
+        val fallback = SiteProfileEntity.DEFAULT_PROFILES.first()
+        selectSiteProfile(fallback)
+      }
     }
   }
 
@@ -167,9 +211,6 @@ class CineBeamViewModel(application: Application) : AndroidViewModel(application
         runCatching { repository.fetchHomeCatalog(customBaseUrl) }
           .onSuccess { catalog ->
             _homeState.value = UiLoadState.Success(catalog)
-            if (_categoryState.value.selectedCategory == null && catalog.categories.isNotEmpty()) {
-              openCategory(catalog.categories.first(), switchTab = false)
-            }
           }
           .onFailure { err ->
             _homeState.value =
@@ -180,10 +221,8 @@ class CineBeamViewModel(application: Application) : AndroidViewModel(application
       }
   }
 
-  fun openCategory(category: SiteCategory, switchTab: Boolean = true) {
-    if (switchTab) {
-      _currentTab.value = PrimaryTab.CATEGORIES
-    }
+  fun openCategoryFromSide(category: SiteCategory) {
+    _currentTab.value = PrimaryTab.CATEGORY_VIEW
     categoryJob?.cancel()
     categoryJob =
       viewModelScope.launch {
@@ -373,9 +412,15 @@ class CineBeamViewModel(application: Application) : AndroidViewModel(application
   }
 
   fun toggleFavorite(detail: MovieDetail) {
-    viewModelScope.launch {
-      repository.toggleFavorite(detail)
-    }
+    viewModelScope.launch { repository.toggleFavorite(detail) }
+  }
+
+  fun toggleFavoriteMovieItem(movie: MovieItem) {
+    viewModelScope.launch { repository.toggleFavoriteFromMovieItem(movie) }
+  }
+
+  fun removeFavorite(movieUrl: String) {
+    viewModelScope.launch { repository.removeFavorite(movieUrl) }
   }
 
   fun startPlayback(
@@ -397,7 +442,6 @@ class CineBeamViewModel(application: Application) : AndroidViewModel(application
         forceEmbedMode = forceEmbedMode,
       )
 
-    // Immediately save initial watch entry so it appears in History even if played briefly
     viewModelScope.launch {
       repository.recordWatchProgress(
         movieUrl = detail.url,
@@ -416,10 +460,35 @@ class CineBeamViewModel(application: Application) : AndroidViewModel(application
 
     streamJob =
       viewModelScope.launch {
-        runCatching { repository.resolveStream(source) }
-          .onSuccess { resolved ->
+        runCatching {
+          val primaryResolved = repository.resolveStream(source)
+          if (primaryResolved.isDirectMedia || forceEmbedMode) {
+            Pair(source, primaryResolved)
+          } else {
+            // Try up to 4 backup servers on the same track/episode via pure OkHttp to play directly in ExoPlayer
+            val backupCandidates =
+              detail.sources
+                .filter {
+                  it.id != source.id &&
+                    it.audioTrack == source.audioTrack &&
+                    it.episodeLabel == source.episodeLabel
+                }
+                .take(4)
+            var foundPair: Pair<VideoServerSource, ResolvedStream>? = null
+            for (candidate in backupCandidates) {
+              val candidateResolved = runCatching { repository.resolveStream(candidate) }.getOrNull()
+              if (candidateResolved?.isDirectMedia == true) {
+                foundPair = Pair(candidate, candidateResolved)
+                break
+              }
+            }
+            foundPair ?: Pair(source, primaryResolved)
+          }
+        }
+          .onSuccess { (winningSource, resolved) ->
             _playerSession.update { current ->
               current?.copy(
+                currentSource = winningSource,
                 resolvedStream = resolved,
                 isResolving = false,
                 errorMessage = null,
@@ -521,13 +590,21 @@ class CineBeamViewModel(application: Application) : AndroidViewModel(application
     viewModelScope.launch { repository.clearAllHistory() }
   }
 
-  fun saveSettings(baseUrl: String, preferredAudio: AudioTrack, adBlockEnabled: Boolean) {
+  fun saveSettings(
+    preferredAudio: AudioTrack,
+    adBlockEnabled: Boolean,
+    updateFeedUrl: String,
+    preferredPlayer: com.example.data.local.ExternalPlayerPreference,
+  ) {
     viewModelScope.launch {
-      val previousUrl = settings.value.baseUrl
-      repository.saveSettings(baseUrl, preferredAudio, adBlockEnabled)
-      if (baseUrl.trim() != previousUrl) {
-        refreshHomeCatalog(baseUrl)
-      }
+      repository.saveSettings(preferredAudio, adBlockEnabled, updateFeedUrl, preferredPlayer)
+    }
+  }
+
+  fun checkForUpdate(feedUrl: String) {
+    viewModelScope.launch {
+      _updateCheckState.value = AppUpdateCheckResult.Checking
+      _updateCheckState.value = repository.checkForAppUpdate(feedUrl)
     }
   }
 
