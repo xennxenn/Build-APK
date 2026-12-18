@@ -1,0 +1,239 @@
+package com.example.ui.screens
+
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.GridItemSpan
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Clear
+import androidx.compose.material.icons.rounded.ExpandMore
+import androidx.compose.material.icons.rounded.Search
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.dp
+import com.example.R
+import com.example.data.model.MovieItem
+import com.example.ui.components.CinemaActionButton
+import com.example.ui.components.CinemaFilterChip
+import com.example.ui.components.CinemaPosterCard
+import com.example.ui.theme.CinemaCrimson
+import com.example.ui.theme.FocusRingWhite
+import com.example.ui.theme.ObsidianCard
+import com.example.ui.theme.ObsidianOutline
+import com.example.ui.theme.TheaterSnow
+import com.example.ui.viewmodel.SearchUiState
+
+private val QUICK_SEARCH_TAGS =
+  listOf("พากย์ไทย", "ซับไทย", "ซีรี่ย์เกาหลี", "ซีรี่ย์จีน", "อนิเมะ", "แอคชั่น", "2026", "Netflix")
+
+@Composable
+fun SearchScreen(
+  state: SearchUiState,
+  isWideLayout: Boolean,
+  onQueryChange: (String) -> Unit,
+  onSearchSubmit: (String?) -> Unit,
+  onMovieClick: (MovieItem) -> Unit,
+  onLoadMore: () -> Unit,
+  modifier: Modifier = Modifier,
+) {
+  val horizontalPad = if (isWideLayout) 28.dp else 16.dp
+
+  Column(modifier = modifier.fillMaxSize().padding(top = 16.dp)) {
+    Text(
+      text = stringResource(R.string.nav_search),
+      style = MaterialTheme.typography.headlineLarge,
+      color = TheaterSnow,
+      modifier = Modifier.padding(horizontal = horizontalPad),
+    )
+
+    Spacer(modifier = Modifier.height(14.dp))
+
+    // Search Input Row
+    Row(
+      modifier =
+        Modifier.fillMaxWidth()
+          .padding(horizontal = horizontalPad)
+          .widthIn(max = 780.dp),
+      horizontalArrangement = Arrangement.spacedBy(12.dp),
+      verticalAlignment = Alignment.CenterVertically,
+    ) {
+      OutlinedTextField(
+        value = state.query,
+        onValueChange = onQueryChange,
+        placeholder = {
+          Text(
+            text = stringResource(R.string.search_placeholder),
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+          )
+        },
+        leadingIcon = {
+          Icon(
+            imageVector = Icons.Rounded.Search,
+            contentDescription = null,
+            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+          )
+        },
+        trailingIcon = {
+          if (state.query.isNotEmpty()) {
+            IconButton(onClick = { onQueryChange("") }) {
+              Icon(
+                imageVector = Icons.Rounded.Clear,
+                contentDescription = "ล้างคำค้นหา",
+                tint = TheaterSnow,
+              )
+            }
+          }
+        },
+        singleLine = true,
+        shape = RoundedCornerShape(14.dp),
+        colors =
+          OutlinedTextFieldDefaults.colors(
+            focusedBorderColor = FocusRingWhite,
+            unfocusedBorderColor = ObsidianOutline,
+            focusedContainerColor = ObsidianCard,
+            unfocusedContainerColor = ObsidianCard,
+            focusedTextColor = TheaterSnow,
+            unfocusedTextColor = TheaterSnow,
+            cursorColor = CinemaCrimson,
+          ),
+        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+        keyboardActions = KeyboardActions(onSearch = { onSearchSubmit(null) }),
+        modifier = Modifier.weight(1f).testTag("search_input"),
+      )
+
+      CinemaActionButton(
+        text = stringResource(R.string.search_button),
+        icon = Icons.Rounded.Search,
+        primary = true,
+        onClick = { onSearchSubmit(null) },
+        modifier = Modifier.testTag("search_submit_button"),
+      )
+    }
+
+    Spacer(modifier = Modifier.height(14.dp))
+
+    // Quick Tag Chips (easy for TV remote users without typing!)
+    LazyRow(
+      contentPadding = PaddingValues(horizontal = horizontalPad),
+      horizontalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+      items(QUICK_SEARCH_TAGS) { tag ->
+        CinemaFilterChip(
+          label = tag,
+          selected = state.query.equals(tag, ignoreCase = true),
+          onClick = { onSearchSubmit(tag) },
+          modifier = Modifier.testTag("quick_search_$tag"),
+        )
+      }
+    }
+
+    Spacer(modifier = Modifier.height(18.dp))
+
+    when {
+      state.isSearching && state.results.isEmpty() -> {
+        Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+          CircularProgressIndicator(color = CinemaCrimson)
+        }
+      }
+
+      !state.hasSearched -> {
+        Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+          Text(
+            text = stringResource(R.string.search_empty_hint),
+            style = MaterialTheme.typography.bodyLarge,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            textAlign = TextAlign.Center,
+            modifier = Modifier.padding(32.dp),
+          )
+        }
+      }
+
+      state.error != null -> {
+        Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+          Text(
+            text = state.error,
+            style = MaterialTheme.typography.titleMedium,
+            color = CinemaCrimson,
+            textAlign = TextAlign.Center,
+          )
+        }
+      }
+
+      state.results.isEmpty() -> {
+        Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+          Text(
+            text = "${stringResource(R.string.search_no_results)} \"${state.query}\"",
+            style = MaterialTheme.typography.titleMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+          )
+        }
+      }
+
+      else -> {
+        LazyVerticalGrid(
+          columns = GridCells.Adaptive(minSize = if (isWideLayout) 156.dp else 132.dp),
+          contentPadding = PaddingValues(horizontal = horizontalPad, vertical = 12.dp),
+          horizontalArrangement = Arrangement.spacedBy(16.dp),
+          verticalArrangement = Arrangement.spacedBy(20.dp),
+          modifier = Modifier.fillMaxSize().testTag("search_results_grid"),
+        ) {
+          items(state.results, key = { it.url }) { movie ->
+            CinemaPosterCard(
+              movie = movie,
+              onClick = { onMovieClick(movie) },
+              cardWidth = if (isWideLayout) 156.dp else 132.dp,
+            )
+          }
+
+          if (state.hasNextPage) {
+            item(span = { GridItemSpan(maxLineSpan) }) {
+              Box(
+                modifier = Modifier.fillMaxWidth().padding(vertical = 16.dp),
+                contentAlignment = Alignment.Center,
+              ) {
+                if (state.isSearching) {
+                  CircularProgressIndicator(color = CinemaCrimson)
+                } else {
+                  CinemaActionButton(
+                    text = stringResource(R.string.action_load_more),
+                    icon = Icons.Rounded.ExpandMore,
+                    primary = false,
+                    onClick = onLoadMore,
+                  )
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

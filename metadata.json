@@ -1,0 +1,6 @@
+{
+  "name": "CineBeam TV",
+  "description": "แอปดูหนังและซีรีส์สำหรับเครื่องโปรเจคเตอร์และ Android TV ดึงข้อมูลเรียลไทม์จาก 123-hdr.com พร้อมเลือกพากย์ไทย/ซับไทย ควบคุมด้วยรีโมททีวี และบันทึกประวัติการรับชมแบบไร้โฆษณา",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

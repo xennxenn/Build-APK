@@ -1,0 +1,551 @@
+package com.example.ui.viewmodel
+
+import android.app.Application
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
+import com.example.data.local.AppDatabase
+import com.example.data.local.AppPreferences
+import com.example.data.local.UserSettings
+import com.example.data.local.WatchHistoryEntity
+import com.example.data.model.AudioTrack
+import com.example.data.model.HomeCatalog
+import com.example.data.model.MovieDetail
+import com.example.data.model.MovieItem
+import com.example.data.model.ResolvedStream
+import com.example.data.model.SiteCategory
+import com.example.data.model.VideoServerSource
+import com.example.data.network.SiteScraperService
+import com.example.data.repository.CineBeamRepository
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import okhttp3.OkHttpClient
+
+enum class PrimaryTab {
+  HOME,
+  CATEGORIES,
+  SEARCH,
+  HISTORY,
+  SETTINGS,
+}
+
+sealed interface UiLoadState<out T> {
+  data object Loading : UiLoadState<Nothing>
+  data class Success<T>(val data: T) : UiLoadState<T>
+  data class Error(val message: String) : UiLoadState<Nothing>
+}
+
+data class CategoryBrowseState(
+  val selectedCategory: SiteCategory? = null,
+  val items: List<MovieItem> = emptyList(),
+  val page: Int = 1,
+  val hasNextPage: Boolean = false,
+  val isLoading: Boolean = false,
+  val isLoadingMore: Boolean = false,
+  val audioFilter: AudioTrack? = null,
+  val error: String? = null,
+)
+
+data class SearchUiState(
+  val query: String = "",
+  val results: List<MovieItem> = emptyList(),
+  val page: Int = 1,
+  val hasNextPage: Boolean = false,
+  val isSearching: Boolean = false,
+  val hasSearched: Boolean = false,
+  val error: String? = null,
+)
+
+data class PlayerSession(
+  val detail: MovieDetail,
+  val currentSource: VideoServerSource,
+  val selectedTrack: AudioTrack,
+  val resumePositionMs: Long = 0L,
+  val resolvedStream: ResolvedStream? = null,
+  val isResolving: Boolean = true,
+  val errorMessage: String? = null,
+  val forceEmbedMode: Boolean = false,
+)
+
+class CineBeamViewModel(application: Application) : AndroidViewModel(application) {
+  private val scraperService = SiteScraperService()
+  private val database = AppDatabase.getInstance(application)
+  private val preferences = AppPreferences(application)
+  private val repository =
+    CineBeamRepository(
+      scraperService = scraperService,
+      watchHistoryDao = database.watchHistoryDao(),
+      preferences = preferences,
+    )
+
+  val okHttpClient: OkHttpClient
+    get() = repository.okHttpClient
+
+  val settings: StateFlow<UserSettings> =
+    repository.settingsFlow.stateIn(
+      scope = viewModelScope,
+      started = SharingStarted.WhileSubscribed(5_000),
+      initialValue = UserSettings(),
+    )
+
+  val watchHistory: StateFlow<List<WatchHistoryEntity>> =
+    repository.watchHistoryFlow.stateIn(
+      scope = viewModelScope,
+      started = SharingStarted.WhileSubscribed(5_000),
+      initialValue = emptyList(),
+    )
+
+  val continueWatching: StateFlow<List<WatchHistoryEntity>> =
+    repository.continueWatchingFlow.stateIn(
+      scope = viewModelScope,
+      started = SharingStarted.WhileSubscribed(5_000),
+      initialValue = emptyList(),
+    )
+
+  val favorites: StateFlow<List<WatchHistoryEntity>> =
+    repository.favoritesFlow.stateIn(
+      scope = viewModelScope,
+      started = SharingStarted.WhileSubscribed(5_000),
+      initialValue = emptyList(),
+    )
+
+  private val _currentTab = MutableStateFlow(PrimaryTab.HOME)
+  val currentTab: StateFlow<PrimaryTab> = _currentTab.asStateFlow()
+
+  private val _homeState = MutableStateFlow<UiLoadState<HomeCatalog>>(UiLoadState.Loading)
+  val homeState: StateFlow<UiLoadState<HomeCatalog>> = _homeState.asStateFlow()
+
+  private val _categoryState = MutableStateFlow(CategoryBrowseState())
+  val categoryState: StateFlow<CategoryBrowseState> = _categoryState.asStateFlow()
+
+  private val _searchState = MutableStateFlow(SearchUiState())
+  val searchState: StateFlow<SearchUiState> = _searchState.asStateFlow()
+
+  private val _activeDetailPreview = MutableStateFlow<MovieItem?>(null)
+  val activeDetailPreview: StateFlow<MovieItem?> = _activeDetailPreview.asStateFlow()
+
+  private val _detailState = MutableStateFlow<UiLoadState<MovieDetail>?>(null)
+  val detailState: StateFlow<UiLoadState<MovieDetail>?> = _detailState.asStateFlow()
+
+  private val _detailSelectedTrack = MutableStateFlow<AudioTrack?>(null)
+  val detailSelectedTrack: StateFlow<AudioTrack?> = _detailSelectedTrack.asStateFlow()
+
+  private val _activeHistoryForDetail = MutableStateFlow<WatchHistoryEntity?>(null)
+  val activeHistoryForDetail: StateFlow<WatchHistoryEntity?> = _activeHistoryForDetail.asStateFlow()
+
+  private val _playerSession = MutableStateFlow<PlayerSession?>(null)
+  val playerSession: StateFlow<PlayerSession?> = _playerSession.asStateFlow()
+
+  private var homeJob: Job? = null
+  private var categoryJob: Job? = null
+  private var detailJob: Job? = null
+  private var streamJob: Job? = null
+  private var historyObserverJob: Job? = null
+
+  init {
+    refreshHomeCatalog()
+  }
+
+  fun selectTab(tab: PrimaryTab) {
+    _currentTab.value = tab
+    if (tab == PrimaryTab.CATEGORIES && _categoryState.value.selectedCategory == null) {
+      val categories = (_homeState.value as? UiLoadState.Success)?.data?.categories.orEmpty()
+      categories.firstOrNull()?.let { openCategory(it, switchTab = false) }
+    }
+  }
+
+  fun refreshHomeCatalog(customBaseUrl: String? = null) {
+    homeJob?.cancel()
+    homeJob =
+      viewModelScope.launch {
+        _homeState.value = UiLoadState.Loading
+        runCatching { repository.fetchHomeCatalog(customBaseUrl) }
+          .onSuccess { catalog ->
+            _homeState.value = UiLoadState.Success(catalog)
+            if (_categoryState.value.selectedCategory == null && catalog.categories.isNotEmpty()) {
+              openCategory(catalog.categories.first(), switchTab = false)
+            }
+          }
+          .onFailure { err ->
+            _homeState.value =
+              UiLoadState.Error(
+                err.message ?: "ไม่สามารถดึงข้อมูลจากเว็บไซต์ได้ กรุณาลองใหม่อีกครั้ง"
+              )
+          }
+      }
+  }
+
+  fun openCategory(category: SiteCategory, switchTab: Boolean = true) {
+    if (switchTab) {
+      _currentTab.value = PrimaryTab.CATEGORIES
+    }
+    categoryJob?.cancel()
+    categoryJob =
+      viewModelScope.launch {
+        _categoryState.update {
+          it.copy(
+            selectedCategory = category,
+            items = emptyList(),
+            page = 1,
+            hasNextPage = false,
+            isLoading = true,
+            isLoadingMore = false,
+            error = null,
+          )
+        }
+        runCatching { repository.fetchCategoryPage(category.url, category.name, page = 1) }
+          .onSuccess { result ->
+            _categoryState.update {
+              it.copy(
+                items = result.items,
+                page = result.page,
+                hasNextPage = result.hasNextPage,
+                isLoading = false,
+                error = null,
+              )
+            }
+          }
+          .onFailure { err ->
+            _categoryState.update {
+              it.copy(
+                isLoading = false,
+                error = err.message ?: "โหลดหมวดหมู่ไม่สำเร็จ",
+              )
+            }
+          }
+      }
+  }
+
+  fun loadMoreCategoryItems() {
+    val state = _categoryState.value
+    val category = state.selectedCategory ?: return
+    if (state.isLoading || state.isLoadingMore || !state.hasNextPage) return
+    viewModelScope.launch {
+      _categoryState.update { it.copy(isLoadingMore = true) }
+      val nextPage = state.page + 1
+      runCatching { repository.fetchCategoryPage(category.url, category.name, page = nextPage) }
+        .onSuccess { result ->
+          _categoryState.update { current ->
+            val merged = (current.items + result.items).distinctBy { it.url }
+            current.copy(
+              items = merged,
+              page = result.page,
+              hasNextPage = result.hasNextPage,
+              isLoadingMore = false,
+            )
+          }
+        }
+        .onFailure {
+          _categoryState.update { it.copy(isLoadingMore = false) }
+        }
+    }
+  }
+
+  fun setCategoryAudioFilter(track: AudioTrack?) {
+    _categoryState.update { it.copy(audioFilter = track) }
+  }
+
+  fun updateSearchQuery(query: String) {
+    _searchState.update { it.copy(query = query) }
+  }
+
+  fun performSearch(overrideQuery: String? = null) {
+    val q = (overrideQuery ?: _searchState.value.query).trim()
+    if (q.isEmpty()) return
+    _searchState.update {
+      it.copy(
+        query = q,
+        isSearching = true,
+        hasSearched = true,
+        error = null,
+        results = emptyList(),
+        page = 1,
+      )
+    }
+    viewModelScope.launch {
+      runCatching { repository.searchMovies(q, page = 1) }
+        .onSuccess { result ->
+          _searchState.update {
+            it.copy(
+              results = result.items,
+              page = result.page,
+              hasNextPage = result.hasNextPage,
+              isSearching = false,
+            )
+          }
+        }
+        .onFailure { err ->
+          _searchState.update {
+            it.copy(
+              isSearching = false,
+              error = err.message ?: "ค้นหาไม่สำเร็จ",
+            )
+          }
+        }
+    }
+  }
+
+  fun loadMoreSearchResults() {
+    val current = _searchState.value
+    if (current.isSearching || !current.hasNextPage || current.query.isBlank()) return
+    viewModelScope.launch {
+      _searchState.update { it.copy(isSearching = true) }
+      val nextPage = current.page + 1
+      runCatching { repository.searchMovies(current.query, page = nextPage) }
+        .onSuccess { result ->
+          _searchState.update { st ->
+            st.copy(
+              results = (st.results + result.items).distinctBy { it.url },
+              page = result.page,
+              hasNextPage = result.hasNextPage,
+              isSearching = false,
+            )
+          }
+        }
+        .onFailure {
+          _searchState.update { it.copy(isSearching = false) }
+        }
+    }
+  }
+
+  fun openMovieDetail(movie: MovieItem, autoPlayImmediately: Boolean = false) {
+    _activeDetailPreview.value = movie
+    _detailState.value = UiLoadState.Loading
+    historyObserverJob?.cancel()
+    historyObserverJob =
+      viewModelScope.launch {
+        repository.observeHistoryItem(movie.url).collect { entity ->
+          _activeHistoryForDetail.value = entity
+        }
+      }
+
+    detailJob?.cancel()
+    detailJob =
+      viewModelScope.launch {
+        runCatching { repository.fetchMovieDetail(movie.url, fallbackItem = movie) }
+          .onSuccess { detail ->
+            _detailState.value = UiLoadState.Success(detail)
+            val savedHistory = repository.getHistoryItem(movie.url)
+            val preferredTrack = savedHistory?.resolvedAudioTrack ?: settings.value.preferredAudioTrack
+            val initialTrack =
+              when {
+                detail.availableTracks.contains(preferredTrack) -> preferredTrack
+                else -> detail.availableTracks.firstOrNull() ?: AudioTrack.THAI_DUB
+              }
+            _detailSelectedTrack.value = initialTrack
+            if (autoPlayImmediately) {
+              val sourceToPlay = pickBestSource(detail, initialTrack, savedHistory)
+              if (sourceToPlay != null) {
+                startPlayback(
+                  detail = detail,
+                  source = sourceToPlay,
+                  resumePositionMs = savedHistory?.positionMs ?: 0L,
+                )
+              }
+            }
+          }
+          .onFailure { err ->
+            _detailState.value =
+              UiLoadState.Error(err.message ?: "ไม่สามารถดึงรายละเอียดเรื่องนี้ได้")
+          }
+      }
+  }
+
+  fun resumeFromHistory(entry: WatchHistoryEntity) {
+    openMovieDetail(entry.toMovieItem(), autoPlayImmediately = true)
+  }
+
+  fun selectDetailTrack(track: AudioTrack) {
+    _detailSelectedTrack.value = track
+  }
+
+  fun closeDetail() {
+    detailJob?.cancel()
+    historyObserverJob?.cancel()
+    _detailState.value = null
+    _activeDetailPreview.value = null
+    _activeHistoryForDetail.value = null
+  }
+
+  fun toggleFavorite(detail: MovieDetail) {
+    viewModelScope.launch {
+      repository.toggleFavorite(detail)
+    }
+  }
+
+  fun startPlayback(
+    detail: MovieDetail,
+    source: VideoServerSource,
+    resumePositionMs: Long = 0L,
+    forceEmbedMode: Boolean = false,
+  ) {
+    streamJob?.cancel()
+    _playerSession.value =
+      PlayerSession(
+        detail = detail,
+        currentSource = source,
+        selectedTrack = source.audioTrack,
+        resumePositionMs = resumePositionMs,
+        resolvedStream = null,
+        isResolving = true,
+        errorMessage = null,
+        forceEmbedMode = forceEmbedMode,
+      )
+
+    // Immediately save initial watch entry so it appears in History even if played briefly
+    viewModelScope.launch {
+      repository.recordWatchProgress(
+        movieUrl = detail.url,
+        title = detail.title,
+        thumbnailUrl = detail.thumbnailUrl,
+        backdropUrl = detail.backdropUrl,
+        categoryName = detail.genres.firstOrNull().orEmpty(),
+        quality = detail.quality,
+        audioTrack = source.audioTrack,
+        episodeLabel = source.episodeLabel,
+        sourceUrl = source.embedOrPageUrl,
+        positionMs = resumePositionMs,
+        durationMs = _activeHistoryForDetail.value?.durationMs ?: 0L,
+      )
+    }
+
+    streamJob =
+      viewModelScope.launch {
+        runCatching { repository.resolveStream(source) }
+          .onSuccess { resolved ->
+            _playerSession.update { current ->
+              current?.copy(
+                resolvedStream = resolved,
+                isResolving = false,
+                errorMessage = null,
+              )
+            }
+          }
+          .onFailure { err ->
+            _playerSession.update { current ->
+              current?.copy(
+                isResolving = false,
+                errorMessage = err.message ?: "ไม่สามารถดึงสตรีมวิดีโอได้",
+              )
+            }
+          }
+      }
+  }
+
+  fun onSnifferCapturedStream(streamUrl: String, headers: Map<String, String>) {
+    val current = _playerSession.value ?: return
+    if (current.resolvedStream?.isDirectMedia == true) return
+    _playerSession.update { session ->
+      session?.copy(
+        resolvedStream =
+          ResolvedStream(
+            streamUrl = streamUrl,
+            isDirectMedia = true,
+            isHls = streamUrl.contains(".m3u8", ignoreCase = true) || streamUrl.contains("/hls/", ignoreCase = true),
+            headers = headers,
+            sourceLabel = session.currentSource.label,
+          ),
+        isResolving = false,
+        forceEmbedMode = false,
+        errorMessage = null,
+      )
+    }
+  }
+
+  fun switchPlayerEmbedMode(enableEmbed: Boolean) {
+    _playerSession.update { it?.copy(forceEmbedMode = enableEmbed, errorMessage = null) }
+  }
+
+  fun switchPlayerAudioTrack(track: AudioTrack) {
+    val session = _playerSession.value ?: return
+    val matchingSource =
+      session.detail.sources.firstOrNull {
+        it.audioTrack == track && it.episodeLabel == session.currentSource.episodeLabel
+      }
+        ?: session.detail.sources.firstOrNull { it.audioTrack == track }
+        ?: return
+    startPlayback(
+      detail = session.detail,
+      source = matchingSource,
+      resumePositionMs = session.resumePositionMs,
+    )
+  }
+
+  fun switchPlayerSource(source: VideoServerSource, keepPosition: Boolean = false) {
+    val session = _playerSession.value ?: return
+    startPlayback(
+      detail = session.detail,
+      source = source,
+      resumePositionMs = if (keepPosition) session.resumePositionMs else 0L,
+    )
+  }
+
+  fun savePlaybackProgress(positionMs: Long, durationMs: Long) {
+    val session = _playerSession.value ?: return
+    _playerSession.update { it?.copy(resumePositionMs = positionMs) }
+    viewModelScope.launch {
+      repository.recordWatchProgress(
+        movieUrl = session.detail.url,
+        title = session.detail.title,
+        thumbnailUrl = session.detail.thumbnailUrl,
+        backdropUrl = session.detail.backdropUrl,
+        categoryName = session.detail.genres.firstOrNull().orEmpty(),
+        quality = session.detail.quality,
+        audioTrack = session.currentSource.audioTrack,
+        episodeLabel = session.currentSource.episodeLabel,
+        sourceUrl = session.currentSource.embedOrPageUrl,
+        positionMs = positionMs,
+        durationMs = durationMs,
+      )
+    }
+  }
+
+  fun closePlayer(finalPositionMs: Long, finalDurationMs: Long) {
+    if (finalPositionMs > 0L) {
+      savePlaybackProgress(finalPositionMs, finalDurationMs)
+    }
+    streamJob?.cancel()
+    _playerSession.value = null
+  }
+
+  fun removeHistoryItem(movieUrl: String) {
+    viewModelScope.launch { repository.removeHistoryItem(movieUrl) }
+  }
+
+  fun clearAllHistory() {
+    viewModelScope.launch { repository.clearAllHistory() }
+  }
+
+  fun saveSettings(baseUrl: String, preferredAudio: AudioTrack, adBlockEnabled: Boolean) {
+    viewModelScope.launch {
+      val previousUrl = settings.value.baseUrl
+      repository.saveSettings(baseUrl, preferredAudio, adBlockEnabled)
+      if (baseUrl.trim() != previousUrl) {
+        refreshHomeCatalog(baseUrl)
+      }
+    }
+  }
+
+  private fun pickBestSource(
+    detail: MovieDetail,
+    preferredTrack: AudioTrack,
+    savedHistory: WatchHistoryEntity?,
+  ): VideoServerSource? {
+    if (savedHistory != null && savedHistory.sourceUrl.isNotBlank()) {
+      detail.sources.firstOrNull { it.embedOrPageUrl == savedHistory.sourceUrl }?.let { return it }
+      detail.sources
+        .firstOrNull {
+          it.audioTrack == savedHistory.resolvedAudioTrack &&
+            it.episodeLabel == savedHistory.episodeLabel
+        }
+        ?.let { return it }
+    }
+    return detail.sources.firstOrNull { it.audioTrack == preferredTrack }
+      ?: detail.sources.firstOrNull()
+  }
+}
