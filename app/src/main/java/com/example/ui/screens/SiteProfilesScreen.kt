@@ -152,7 +152,7 @@ fun SiteProfilesScreen(
               modifier = Modifier.size(20.dp),
             )
             Text(
-              text = "แนะนำ: 037-HDDMovies และ IDNStart เล่นในแอปและ VLC ได้ทันที ส่วนบางเว็บ (เช่น SeriesDays / NungHD4K / 123-HD) มีระบบบล็อกไอพี/Cloudflare ทำให้ขึ้นอยู่กับเน็ตบ้านหรือมือถือที่ใช้",
+              text = "รองรับการดึงสตรีมตรงเข้าแอปและ VLC/MX Player โดยตรง (แนะนำ: 037-HDDMovies, NungHD4K, IDNStart และ SeriesDays) หากบางเว็บติดป้องกัน Cloudflare บนเครือข่ายบางจุด สามารถสลับโปรไฟล์เว็บได้ทันที",
               style = MaterialTheme.typography.bodySmall,
               color = TheaterSnow,
             )

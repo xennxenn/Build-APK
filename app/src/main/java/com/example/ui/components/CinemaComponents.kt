@@ -1,16 +1,13 @@
 package com.example.ui.components
 
-import androidx.compose.animation.animateColorAsState
+import android.content.Context
 import androidx.compose.animation.core.Spring
-import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
-import androidx.compose.foundation.clickable
-import androidx.compose.foundation.focusable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsFocusedAsState
 import androidx.compose.foundation.layout.Arrangement
@@ -36,7 +33,6 @@ import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Star
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
@@ -52,6 +48,7 @@ import androidx.compose.ui.draw.scale
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.painter.ColorPainter
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
@@ -63,8 +60,13 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.zIndex
-import coil.compose.SubcomposeAsyncImage
+import coil.ImageLoader
+import coil.compose.AsyncImage
+import coil.disk.DiskCache
+import coil.memory.MemoryCache
+import coil.request.CachePolicy
 import coil.request.ImageRequest
+import coil.size.Size
 import com.example.R
 import com.example.data.local.WatchHistoryEntity
 import com.example.data.model.AudioTrack
@@ -79,6 +81,59 @@ import com.example.ui.theme.ObsidianVoid
 import com.example.ui.theme.ProjectorGold
 import com.example.ui.theme.SapphireAccent
 import com.example.ui.theme.TheaterSnow
+import java.io.File
+import java.util.concurrent.TimeUnit
+import okhttp3.ConnectionPool
+import okhttp3.Dispatcher
+import okhttp3.OkHttpClient
+
+/**
+ * Shared singleton Coil ImageLoader with aggressive memory/disk caching and connection pooling
+ * to keep TV/phone scrolling smooth without re-downloading posters.
+ */
+object CinemaImageLoader {
+  @Volatile private var instance: ImageLoader? = null
+
+  fun get(context: Context): ImageLoader {
+    return instance ?: synchronized(this) {
+      instance ?: build(context.applicationContext).also { instance = it }
+    }
+  }
+
+  private fun build(appContext: Context): ImageLoader {
+    val imgOkHttp =
+      OkHttpClient.Builder()
+        .dispatcher(
+          Dispatcher().apply {
+            maxRequests = 48
+            maxRequestsPerHost = 12
+          }
+        )
+        .connectionPool(ConnectionPool(8, 5, TimeUnit.MINUTES))
+        .connectTimeout(6, TimeUnit.SECONDS)
+        .readTimeout(10, TimeUnit.SECONDS)
+        .build()
+
+    return ImageLoader.Builder(appContext)
+      .okHttpClient(imgOkHttp)
+      .memoryCache {
+        MemoryCache.Builder(appContext)
+          .maxSizePercent(0.25)
+          .build()
+      }
+      .diskCache {
+        DiskCache.Builder()
+          .directory(File(appContext.cacheDir, "dootv_image_cache"))
+          .maxSizeBytes(60L * 1024L * 1024L)
+          .build()
+      }
+      .crossfade(120)
+      .respectCacheHeaders(false)
+      .build()
+  }
+}
+
+private val PosterPlaceholderPainter = ColorPainter(ObsidianCard)
 
 @Composable
 fun CinemaRemoteImage(
@@ -87,22 +142,29 @@ fun CinemaRemoteImage(
   modifier: Modifier = Modifier,
   contentScale: ContentScale = ContentScale.Crop,
   referer: String? = null,
+  isWideBackdrop: Boolean = false,
 ) {
   val context = LocalContext.current
+  val fallbackPainter = painterResource(id = R.drawable.img_cinema_backdrop_1797584991976)
   if (url.isBlank()) {
     Image(
-      painter = painterResource(id = R.drawable.img_cinema_backdrop_1797584991976),
+      painter = fallbackPainter,
       contentDescription = contentDescription,
       modifier = modifier,
       contentScale = contentScale,
     )
     return
   }
+  val imageLoader = remember(context) { CinemaImageLoader.get(context) }
+  val targetSize = remember(isWideBackdrop) { if (isWideBackdrop) Size(720, 405) else Size(320, 480) }
   val request =
-    remember(url, referer) {
+    remember(url, referer, isWideBackdrop) {
       ImageRequest.Builder(context)
         .data(url)
-        .crossfade(250)
+        .size(targetSize)
+        .memoryCachePolicy(CachePolicy.ENABLED)
+        .diskCachePolicy(CachePolicy.ENABLED)
+        .crossfade(120)
         .addHeader("User-Agent", SiteScraperService.DESKTOP_USER_AGENT)
         .apply {
           if (!referer.isNullOrBlank()) {
@@ -111,30 +173,14 @@ fun CinemaRemoteImage(
         }
         .build()
     }
-  SubcomposeAsyncImage(
+  AsyncImage(
     model = request,
+    imageLoader = imageLoader,
     contentDescription = contentDescription,
+    placeholder = PosterPlaceholderPainter,
+    error = fallbackPainter,
     modifier = modifier,
     contentScale = contentScale,
-    loading = {
-      Box(
-        modifier =
-          Modifier.fillMaxSize()
-            .background(
-              Brush.linearGradient(
-                listOf(ObsidianCard, ObsidianSurface, ObsidianCard)
-              )
-            )
-      )
-    },
-    error = {
-      Image(
-        painter = painterResource(id = R.drawable.img_cinema_backdrop_1797584991976),
-        contentDescription = contentDescription,
-        modifier = Modifier.fillMaxSize(),
-        contentScale = contentScale,
-      )
-    },
   )
 }
 
@@ -198,20 +244,12 @@ fun CinemaPosterCard(
 
   val scale by
     animateFloatAsState(
-      targetValue = if (isFocused) 1.07f else 1f,
-      animationSpec = spring(stiffness = Spring.StiffnessMediumLow),
+      targetValue = if (isFocused) 1.06f else 1f,
+      animationSpec = spring(stiffness = Spring.StiffnessMedium),
       label = "poster_scale",
     )
-  val borderWidth by
-    animateDpAsState(
-      targetValue = if (isFocused) 3.dp else 1.dp,
-      label = "poster_border",
-    )
-  val borderColor by
-    animateColorAsState(
-      targetValue = if (isFocused) FocusRingWhite else Color.White.copy(alpha = 0.09f),
-      label = "poster_border_color",
-    )
+  val borderWidth = if (isFocused) 3.dp else 1.dp
+  val borderColor = if (isFocused) FocusRingWhite else Color.White.copy(alpha = 0.09f)
 
   // Single focus target via Surface(onClick = ...) so TV D-Pad moves 1-to-1 and OK activates immediately
   Surface(
@@ -231,11 +269,17 @@ fun CinemaPosterCard(
         modifier =
           Modifier.fillMaxWidth()
             .aspectRatio(2f / 3f)
-            .shadow(
-              elevation = if (isFocused) 20.dp else 4.dp,
-              shape = RoundedCornerShape(14.dp),
-              ambientColor = if (isFocused) CinemaCrimson else Color.Black,
-              spotColor = if (isFocused) CinemaCrimson else Color.Black,
+            .then(
+              if (isFocused) {
+                Modifier.shadow(
+                  elevation = 16.dp,
+                  shape = RoundedCornerShape(14.dp),
+                  ambientColor = CinemaCrimson,
+                  spotColor = CinemaCrimson,
+                )
+              } else {
+                Modifier
+              }
             )
             .clip(RoundedCornerShape(14.dp))
             .background(ObsidianCard)
@@ -246,6 +290,7 @@ fun CinemaPosterCard(
           contentDescription = movie.title,
           modifier = Modifier.fillMaxSize(),
           referer = movie.url,
+          isWideBackdrop = false,
         )
 
         // Top badges row: Quality & Episode
@@ -384,6 +429,7 @@ fun ContinueWatchingCard(
             contentDescription = entry.title,
             modifier = Modifier.fillMaxSize(),
             referer = entry.movieUrl,
+            isWideBackdrop = true,
           )
           Box(
             modifier =
@@ -509,6 +555,7 @@ fun CinemaHeroBillboard(
       contentDescription = movie.title,
       modifier = Modifier.fillMaxSize(),
       referer = movie.url,
+      isWideBackdrop = true,
     )
 
     // Cinematic left-to-right and bottom-to-top vignette scrims

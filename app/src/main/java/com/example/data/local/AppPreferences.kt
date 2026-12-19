@@ -32,7 +32,6 @@ data class UserSettings(
   val baseUrl: String = SafeUrlValidator.DEFAULT_BASE_URL,
   val preferredAudioTrack: AudioTrack = AudioTrack.THAI_DUB,
   val adBlockEnabled: Boolean = true,
-  val updateFeedUrl: String = "",
   val preferredPlayer: ExternalPlayerPreference = ExternalPlayerPreference.INTERNAL_EXO,
 )
 
@@ -42,7 +41,6 @@ class AppPreferences(private val context: Context) {
     val BASE_URL = stringPreferencesKey("base_url")
     val PREFERRED_AUDIO = stringPreferencesKey("preferred_audio_track")
     val AD_BLOCK_ENABLED = booleanPreferencesKey("ad_block_enabled")
-    val UPDATE_FEED_URL = stringPreferencesKey("update_feed_url")
     val PREFERRED_PLAYER = stringPreferencesKey("preferred_player")
   }
 
@@ -53,7 +51,6 @@ class AppPreferences(private val context: Context) {
         baseUrl = SafeUrlValidator.normalizeBaseUrl(prefs[Keys.BASE_URL] ?: SafeUrlValidator.DEFAULT_BASE_URL),
         preferredAudioTrack = AudioTrack.fromStorageKey(prefs[Keys.PREFERRED_AUDIO]),
         adBlockEnabled = prefs[Keys.AD_BLOCK_ENABLED] ?: true,
-        updateFeedUrl = prefs[Keys.UPDATE_FEED_URL].orEmpty(),
         preferredPlayer = ExternalPlayerPreference.fromStorageKey(prefs[Keys.PREFERRED_PLAYER]),
       )
     }
@@ -69,15 +66,11 @@ class AppPreferences(private val context: Context) {
   suspend fun saveSettings(
     preferredAudio: AudioTrack,
     adBlockEnabled: Boolean,
-    updateFeedUrl: String,
     preferredPlayer: ExternalPlayerPreference = ExternalPlayerPreference.INTERNAL_EXO,
   ) {
-    val safeUpdateUrl =
-      updateFeedUrl.trim().takeIf { it.isNotEmpty() && SafeUrlValidator.isSafeExternalUrl(it) }.orEmpty()
     context.cineBeamDataStore.edit { prefs ->
       prefs[Keys.PREFERRED_AUDIO] = preferredAudio.name
       prefs[Keys.AD_BLOCK_ENABLED] = adBlockEnabled
-      prefs[Keys.UPDATE_FEED_URL] = safeUpdateUrl
       prefs[Keys.PREFERRED_PLAYER] = preferredPlayer.name
     }
   }

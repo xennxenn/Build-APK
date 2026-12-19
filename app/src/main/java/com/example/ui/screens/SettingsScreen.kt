@@ -2,7 +2,6 @@ package com.example.ui.screens
 
 import android.content.Intent
 import android.net.Uri
-import android.view.KeyEvent as AndroidKeyEvent
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsFocusedAsState
@@ -25,8 +24,8 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.ClosedCaption
+import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Language
-import androidx.compose.material.icons.rounded.OpenInBrowser
 import androidx.compose.material.icons.rounded.PlayCircleOutline
 import androidx.compose.material.icons.rounded.RecordVoiceOver
 import androidx.compose.material.icons.rounded.SettingsRemote
@@ -35,8 +34,6 @@ import androidx.compose.material.icons.rounded.SystemUpdate
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
@@ -48,14 +45,9 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.focus.FocusDirection
 import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.input.key.KeyEventType
-import androidx.compose.ui.input.key.onPreviewKeyEvent
-import androidx.compose.ui.input.key.type
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
@@ -75,8 +67,6 @@ import com.example.ui.theme.CinemaCrimson
 import com.example.ui.theme.EmeraldLive
 import com.example.ui.theme.FocusRingWhite
 import com.example.ui.theme.ObsidianCard
-import com.example.ui.theme.ObsidianOutline
-import com.example.ui.theme.ObsidianVoid
 import com.example.ui.theme.ProjectorGold
 import com.example.ui.theme.SapphireAccent
 import com.example.ui.theme.TheaterSnow
@@ -88,17 +78,15 @@ fun SettingsScreen(
   activeProfile: SiteProfileEntity?,
   updateCheckState: AppUpdateCheckResult,
   isWideLayout: Boolean,
-  onSaveSettings: (AudioTrack, Boolean, String, ExternalPlayerPreference) -> Unit,
-  onCheckUpdate: (String) -> Unit,
+  onSaveSettings: (AudioTrack, Boolean, ExternalPlayerPreference) -> Unit,
+  onCheckUpdate: () -> Unit,
   onOpenProfiles: () -> Unit,
   modifier: Modifier = Modifier,
 ) {
   val context = LocalContext.current
-  val focusManager = LocalFocusManager.current
   val horizontalPad = if (isWideLayout) 28.dp else 16.dp
   var selectedAudio by remember(settings.preferredAudioTrack) { mutableStateOf(settings.preferredAudioTrack) }
   var adBlockEnabled by remember(settings.adBlockEnabled) { mutableStateOf(settings.adBlockEnabled) }
-  var updateFeedUrlInput by remember(settings.updateFeedUrl) { mutableStateOf(settings.updateFeedUrl) }
   var selectedPlayer by remember(settings.preferredPlayer) { mutableStateOf(settings.preferredPlayer) }
   var savedMessage by remember { mutableStateOf(false) }
 
@@ -189,50 +177,9 @@ fun SettingsScreen(
         }
 
         Text(
-          text = stringResource(R.string.update_url_label),
+          text = "ระบบตรวจสอบเวอร์ชันใหม่ให้อัตโนมัติทุกครั้งที่เปิดแอปจากสภาพแวดล้อมระบบ (ไม่ต้องกรอกคีย์หรือ URL ในแอป)",
           style = MaterialTheme.typography.bodySmall,
           color = MaterialTheme.colorScheme.onSurfaceVariant,
-        )
-
-        OutlinedTextField(
-          value = updateFeedUrlInput,
-          onValueChange = {
-            updateFeedUrlInput = it
-            savedMessage = false
-          },
-          placeholder = {
-            Text(
-              text = "https://api.github.com/repos/username/DooTV/releases/latest",
-              style = MaterialTheme.typography.bodySmall,
-            )
-          },
-          singleLine = true,
-          shape = RoundedCornerShape(12.dp),
-          colors =
-            OutlinedTextFieldDefaults.colors(
-              focusedBorderColor = FocusRingWhite,
-              unfocusedBorderColor = ObsidianOutline,
-              focusedTextColor = TheaterSnow,
-              unfocusedTextColor = TheaterSnow,
-              cursorColor = CinemaCrimson,
-            ),
-          modifier =
-            Modifier.fillMaxWidth()
-              .onPreviewKeyEvent { keyEvent ->
-                if (keyEvent.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
-                when (keyEvent.nativeKeyEvent.keyCode) {
-                  AndroidKeyEvent.KEYCODE_DPAD_DOWN -> {
-                    focusManager.moveFocus(FocusDirection.Down)
-                    true
-                  }
-                  AndroidKeyEvent.KEYCODE_DPAD_UP -> {
-                    focusManager.moveFocus(FocusDirection.Up)
-                    true
-                  }
-                  else -> false
-                }
-              }
-              .testTag("settings_update_url_input"),
         )
 
         Row(
@@ -243,10 +190,7 @@ fun SettingsScreen(
             text = stringResource(R.string.update_check_button),
             icon = Icons.Rounded.SystemUpdate,
             primary = false,
-            onClick = {
-              onSaveSettings(selectedAudio, adBlockEnabled, updateFeedUrlInput, selectedPlayer)
-              onCheckUpdate(updateFeedUrlInput)
-            },
+            onClick = { onCheckUpdate() },
             modifier = Modifier.testTag("settings_check_update_button"),
           )
 
@@ -314,7 +258,7 @@ fun SettingsScreen(
                 }
                 CinemaActionButton(
                   text = stringResource(R.string.update_open_download),
-                  icon = Icons.Rounded.OpenInBrowser,
+                  icon = Icons.Rounded.Download,
                   primary = true,
                   onClick = {
                     val url = updateCheckState.downloadUrl
@@ -492,7 +436,7 @@ fun SettingsScreen(
           icon = Icons.Rounded.Check,
           primary = true,
           onClick = {
-            onSaveSettings(selectedAudio, adBlockEnabled, updateFeedUrlInput, selectedPlayer)
+            onSaveSettings(selectedAudio, adBlockEnabled, selectedPlayer)
             savedMessage = true
           },
           modifier = Modifier.testTag("settings_save_button"),

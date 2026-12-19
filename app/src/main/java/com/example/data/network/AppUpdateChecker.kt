@@ -33,16 +33,38 @@ sealed interface AppUpdateCheckResult {
  */
 class AppUpdateChecker(private val okHttpClient: OkHttpClient) {
 
-  suspend fun checkForUpdate(rawUrl: String): AppUpdateCheckResult =
+  companion object {
+    private const val PLACEHOLDER_FEED_URL = "https://api.github.com/repos/owner/DooTV/releases/latest"
+
+    fun configuredFeedUrl(): String = BuildConfig.DOOTV_UPDATE_FEED_URL.trim()
+
+    fun isConfigured(): Boolean {
+      val url = configuredFeedUrl()
+      return url.isNotEmpty() &&
+        !url.equals(PLACEHOLDER_FEED_URL, ignoreCase = true) &&
+        url.startsWith("https://", ignoreCase = true) &&
+        SafeUrlValidator.isSafeExternalUrl(url)
+    }
+  }
+
+  suspend fun checkForUpdate(silentIfUnconfigured: Boolean = false): AppUpdateCheckResult =
     withContext(Dispatchers.IO) {
-      val trimmed = rawUrl.trim()
-      if (trimmed.isEmpty()) {
-        return@withContext AppUpdateCheckResult.Error(
-          "กรุณาระบุ URL สำหรับตรวจสอบอัปเดต (เช่น ลิงก์ GitHub Releases API หรือไฟล์ version.json)"
-        )
+      val trimmed = configuredFeedUrl()
+      if (trimmed.isEmpty() || trimmed.equals(PLACEHOLDER_FEED_URL, ignoreCase = true)) {
+        return@withContext if (silentIfUnconfigured) {
+          AppUpdateCheckResult.Idle
+        } else {
+          AppUpdateCheckResult.Error(
+            "ยังไม่ได้ตั้งค่าแหล่งอัปเดต DOOTV_UPDATE_FEED_URL ในสภาพแวดล้อมระบบ (Secrets)"
+          )
+        }
       }
       if (!SafeUrlValidator.isSafeExternalUrl(trimmed) || !trimmed.startsWith("https://", ignoreCase = true)) {
-        return@withContext AppUpdateCheckResult.Error("URL อัปเดตต้องขึ้นต้นด้วย https:// เท่านั้น")
+        return@withContext if (silentIfUnconfigured) {
+          AppUpdateCheckResult.Idle
+        } else {
+          AppUpdateCheckResult.Error("ค่า DOOTV_UPDATE_FEED_URL ในระบบต้องเป็นลิงก์ https:// ที่ปลอดภัย")
+        }
       }
 
       try {
@@ -55,14 +77,18 @@ class AppUpdateChecker(private val okHttpClient: OkHttpClient) {
 
         okHttpClient.newCall(request).execute().use { response ->
           if (!response.isSuccessful) {
-            throw IOException("เซิร์ฟเวอร์ตอบกลับรหัส HTTP ${response.code}")
+            throw IOException("เซิร์ฟเวอร์อัปเดตตอบกลับรหัส HTTP ${response.code}")
           }
           val body = response.body?.string().orEmpty()
-          if (body.isBlank()) throw IOException("ไม่พบข้อมูลเวอร์ชันจาก URL นี้")
+          if (body.isBlank()) throw IOException("ไม่พบข้อมูลเวอร์ชันจากเซิร์ฟเวอร์อัปเดต")
           parseUpdateJson(body)
         }
       } catch (e: Exception) {
-        AppUpdateCheckResult.Error(e.message ?: "ตรวจสอบอัปเดตไม่สำเร็จ")
+        if (silentIfUnconfigured) {
+          AppUpdateCheckResult.Idle
+        } else {
+          AppUpdateCheckResult.Error(e.message ?: "ตรวจสอบอัปเดตไม่สำเร็จ")
+        }
       }
     }
 

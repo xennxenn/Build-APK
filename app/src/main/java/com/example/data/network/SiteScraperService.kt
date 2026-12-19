@@ -10,7 +10,9 @@ import com.example.data.model.MovieItem
 import com.example.data.model.ResolvedStream
 import com.example.data.model.SiteCategory
 import com.example.data.model.VideoServerSource
+import java.io.File
 import java.io.IOException
+import java.net.URI
 import java.net.URLDecoder
 import java.net.URLEncoder
 import java.util.concurrent.TimeUnit
@@ -19,8 +21,11 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.supervisorScope
 import kotlinx.coroutines.withContext
+import okhttp3.Cache
+import okhttp3.ConnectionPool
 import okhttp3.Cookie
 import okhttp3.CookieJar
+import okhttp3.Dispatcher
 import okhttp3.FormBody
 import okhttp3.HttpUrl
 import okhttp3.MediaType.Companion.toMediaType
@@ -31,9 +36,13 @@ import org.json.JSONObject
 import org.jsoup.Jsoup
 import org.jsoup.nodes.Document
 import org.jsoup.nodes.Element
-import java.net.URI
 
-class SiteScraperService {
+class CloudflareChallengeException(
+  val challengeUrl: String,
+  message: String,
+) : IOException(message)
+
+class SiteScraperService(cacheDir: File? = null) {
 
   companion object {
     const val DESKTOP_USER_AGENT =
@@ -82,11 +91,15 @@ class SiteScraperService {
       )
   }
 
+  private fun activeUserAgent(): String =
+    WebSessionBridge.getEffectiveUserAgent(DESKTOP_USER_AGENT)
+
   private val memoryCookieJar =
     object : CookieJar {
       private val store = mutableMapOf<String, MutableList<Cookie>>()
 
       override fun saveFromResponse(url: HttpUrl, cookies: List<Cookie>) {
+        WebSessionBridge.saveCookiesToWebView(url.toString(), cookies)
         synchronized(store) {
           val hostCookies = store.getOrPut(url.host) { mutableListOf() }
           cookies.forEach { newCookie ->
@@ -98,26 +111,96 @@ class SiteScraperService {
 
       override fun loadForRequest(url: HttpUrl): List<Cookie> {
         val now = System.currentTimeMillis()
+        val merged = LinkedHashMap<String, Cookie>()
         synchronized(store) {
-          val list = store[url.host] ?: return emptyList()
-          list.removeAll { it.expiresAt < now }
-          return list.toList()
+          val list = store[url.host]
+          if (list != null) {
+            list.removeAll { it.expiresAt < now }
+            list.forEach { merged[it.name] = it }
+          }
         }
+        // Overlay WebView CookieManager cookies (e.g. cf_clearance from in-app verification)
+        WebSessionBridge.loadCookiesForOkHttp(url).forEach { webCookie ->
+          merged[webCookie.name] = webCookie
+        }
+        return merged.values.toList()
       }
     }
+
+  private data class CacheEntry<T>(val value: T, val expiresAtMs: Long)
+
+  private class TtlLruCache<T>(private val maxEntries: Int, private val ttlMs: Long) {
+    private val map =
+      object : LinkedHashMap<String, CacheEntry<T>>(maxEntries + 1, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, CacheEntry<T>>?): Boolean {
+          return size > maxEntries
+        }
+      }
+
+    @Synchronized
+    fun get(key: String): T? {
+      val entry = map[key] ?: return null
+      if (System.currentTimeMillis() > entry.expiresAtMs) {
+        map.remove(key)
+        return null
+      }
+      return entry.value
+    }
+
+    @Synchronized
+    fun put(key: String, value: T) {
+      map[key] = CacheEntry(value, System.currentTimeMillis() + ttlMs)
+    }
+
+    @Synchronized
+    fun clear() {
+      map.clear()
+    }
+  }
+
+  private val homeCache = TtlLruCache<HomeCatalog>(maxEntries = 8, ttlMs = 5 * 60_000L)
+  private val categoryCache = TtlLruCache<CategoryPageResult>(maxEntries = 32, ttlMs = 5 * 60_000L)
+  private val detailCache = TtlLruCache<MovieDetail>(maxEntries = 48, ttlMs = 5 * 60_000L)
+  private val streamCache = TtlLruCache<ResolvedStream>(maxEntries = 48, ttlMs = 6 * 60_000L)
+
+  fun clearCaches() {
+    homeCache.clear()
+    categoryCache.clear()
+    detailCache.clear()
+    streamCache.clear()
+  }
 
   val okHttpClient: OkHttpClient =
     OkHttpClient.Builder()
       .cookieJar(memoryCookieJar)
-      .connectTimeout(15, TimeUnit.SECONDS)
-      .readTimeout(20, TimeUnit.SECONDS)
+      .dispatcher(
+        Dispatcher().apply {
+          maxRequests = 64
+          maxRequestsPerHost = 16
+        }
+      )
+      .connectionPool(ConnectionPool(12, 5, TimeUnit.MINUTES))
+      .apply {
+        if (cacheDir != null) {
+          runCatching {
+            if (!cacheDir.exists()) cacheDir.mkdirs()
+            cache(Cache(cacheDir, 20L * 1024L * 1024L))
+          }
+        }
+      }
+      .connectTimeout(8, TimeUnit.SECONDS)
+      .readTimeout(12, TimeUnit.SECONDS)
+      .writeTimeout(10, TimeUnit.SECONDS)
       .followRedirects(true)
       .followSslRedirects(true)
       .build()
 
-  suspend fun fetchHomeCatalog(rawBaseUrl: String): HomeCatalog =
+  suspend fun fetchHomeCatalog(rawBaseUrl: String, forceRefresh: Boolean = false): HomeCatalog =
     withContext(Dispatchers.IO) {
       val baseUrl = SafeUrlValidator.normalizeBaseUrl(rawBaseUrl)
+      if (!forceRefresh) {
+        homeCache.get(baseUrl)?.let { return@withContext it }
+      }
       val html = fetchHtml(baseUrl, referer = baseUrl)
       val doc = Jsoup.parse(html, baseUrl)
 
@@ -147,10 +230,10 @@ class SiteScraperService {
         }
       }
 
-      // If the homepage only gave a single grid, concurrently load the top 4 website categories
-      // so the projector home screen immediately mirrors the website's category rows.
-      if (finalSections.size < 3 && categories.isNotEmpty()) {
-        val primaryToLoad = categories.filter { it.isPrimary }.take(4)
+      // If the homepage only gave a single grid, concurrently load up to 2 primary categories
+      // so the home screen stays fast and snappy while still offering rich browse rows.
+      if (finalSections.size < 2 && categories.isNotEmpty()) {
+        val primaryToLoad = categories.filter { it.isPrimary }.take(2)
         val extraSections =
           supervisorScope {
             primaryToLoad
@@ -159,7 +242,7 @@ class SiteScraperService {
                   runCatching {
                     val catResult = fetchCategoryPage(cat.url, cat.name, page = 1)
                     if (catResult.items.isNotEmpty()) {
-                      CategorySection(cat, catResult.items.take(16))
+                      CategorySection(cat, catResult.items.take(14))
                     } else {
                       null
                     }
@@ -181,7 +264,11 @@ class SiteScraperService {
         categories = categories,
         featured = featured,
         sections = finalSections,
-      )
+      ).also { catalog ->
+        if (catalog.featured.isNotEmpty() || catalog.sections.isNotEmpty()) {
+          homeCache.put(baseUrl, catalog)
+        }
+      }
     }
 
   suspend fun fetchCategoryPage(
@@ -194,6 +281,7 @@ class SiteScraperService {
         SafeUrlValidator.resolveUrl(SafeUrlValidator.DEFAULT_BASE_URL, categoryUrl)
           ?: throw IOException("URL หมวดหมู่ไม่ถูกต้อง")
       val pagedUrl = buildPagedUrl(safeBase, page)
+      categoryCache.get(pagedUrl)?.let { return@withContext it }
       val html = fetchHtml(pagedUrl, referer = safeBase)
       val doc = Jsoup.parse(html, pagedUrl)
       val items = extractMoviesFromContainer(doc.body(), pagedUrl, categoryName)
@@ -203,7 +291,11 @@ class SiteScraperService {
         page = page,
         items = items,
         hasNextPage = hasNext && items.isNotEmpty(),
-      )
+      ).also { result ->
+        if (result.items.isNotEmpty()) {
+          categoryCache.put(pagedUrl, result)
+        }
+      }
     }
 
   suspend fun searchSite(
@@ -249,6 +341,7 @@ class SiteScraperService {
       val safeUrl =
         SafeUrlValidator.resolveUrl(SafeUrlValidator.DEFAULT_BASE_URL, movieUrl)
           ?: throw IOException("URL วิดีโอไม่ถูกต้อง")
+      detailCache.get(safeUrl)?.let { return@withContext it }
       val html = fetchHtml(safeUrl, referer = safeUrl)
       val doc = Jsoup.parse(html, safeUrl)
 
@@ -328,7 +421,9 @@ class SiteScraperService {
         availableTracks = availableTracks,
         sources = sources,
         relatedMovies = relatedMovies,
-      )
+      ).also { detail ->
+        detailCache.put(safeUrl, detail)
+      }
     }
 
   /**
@@ -337,49 +432,68 @@ class SiteScraperService {
    */
   suspend fun resolveStream(source: VideoServerSource): ResolvedStream =
     withContext(Dispatchers.IO) {
+      val cacheKey = "${source.embedOrPageUrl}|${source.directStreamUrl.orEmpty()}|${source.refererUrl}"
+      streamCache.get(cacheKey)?.let { cached ->
+        if (cached.isDirectMedia) return@withContext cached
+      }
       val defaultHeaders = buildStreamHeaders(source.refererUrl)
 
       // 0. Already a direct media URL — verify it actually responds with playable media
       if (!source.directStreamUrl.isNullOrBlank() && AdBlocker.isLikelyVideoStream(source.directStreamUrl)) {
-        if (verifyPlayableStream(source.directStreamUrl, defaultHeaders)) {
+        val verifiedHeaders = verifyAndRefineStreamHeaders(source.directStreamUrl, defaultHeaders)
+        if (verifiedHeaders != null) {
           return@withContext ResolvedStream(
             streamUrl = source.directStreamUrl,
             isDirectMedia = true,
             isHls = AdBlocker.isHlsUrl(source.directStreamUrl),
-            headers = defaultHeaders,
+            headers = verifiedHeaders,
             sourceLabel = source.label,
-          )
+          ).also { streamCache.put(cacheKey, it) }
         }
       }
 
       if (AdBlocker.isLikelyVideoStream(source.embedOrPageUrl)) {
-        if (verifyPlayableStream(source.embedOrPageUrl, defaultHeaders)) {
+        val verifiedHeaders = verifyAndRefineStreamHeaders(source.embedOrPageUrl, defaultHeaders)
+        if (verifiedHeaders != null) {
           return@withContext ResolvedStream(
             streamUrl = source.embedOrPageUrl,
             isDirectMedia = true,
             isHls = AdBlocker.isHlsUrl(source.embedOrPageUrl),
-            headers = defaultHeaders,
+            headers = verifiedHeaders,
             sourceLabel = source.label,
-          )
+          ).also { streamCache.put(cacheKey, it) }
         }
       }
 
       val queue = ArrayDeque<Pair<String, String>>()
       val visited = mutableSetOf<String>()
+      // If source is a ticket redirector with a Base64-encoded target= embed (e.g. 037-HDDMovies),
+      // try the decoded embed URL directly first to avoid flaky 502 redirectors, while keeping original as backup.
+      val directTicketTarget = extractDecodedTicketTarget(source.embedOrPageUrl)
+      if (directTicketTarget != null) {
+        queue.addLast(directTicketTarget to source.refererUrl)
+      }
       queue.addLast(source.embedOrPageUrl to source.refererUrl)
 
       var deepestCleanEmbedUrl: String? = null
       var deepestEmbedReferer = source.refererUrl
       var anyHopSucceeded = false
       var lastServerError: String? = null
+      var lastCloudflareUrl: String? = null
       var attempts = 0
 
-      while (queue.isNotEmpty() && attempts < 8) {
+      while (queue.isNotEmpty() && attempts < 10) {
         val (currentUrl, currentReferer) = queue.removeFirst()
         val normalizedKey = stripNonRouterFragment(currentUrl).trim()
         if (normalizedKey.isBlank() || !visited.add(normalizedKey)) continue
         if (!SafeUrlValidator.isSafeExternalUrl(normalizedKey) || AdBlocker.isAdUrl(normalizedKey)) continue
         attempts++
+
+        // Also unwrap any nested ticket target= URL discovered mid-chain
+        val nestedTicketTarget = extractDecodedTicketTarget(normalizedKey)
+        if (nestedTicketTarget != null && nestedTicketTarget !in visited) {
+          queue.addFirst(nestedTicketTarget to currentReferer)
+        }
 
         // Special handler for SPA hash-router embeds like SeriesDays (https://c-78.mvshd.com/#/embed/<uuid>)
         if (normalizedKey.contains("#/embed/", ignoreCase = true)) {
@@ -391,19 +505,28 @@ class SiteScraperService {
               isHls = AdBlocker.isHlsUrl(mvshdResult.first),
               headers = mvshdResult.second,
               sourceLabel = source.label,
-            )
+            ).also { streamCache.put(cacheKey, it) }
           }
-          // Preserve full #/embed/<uuid> URL for browser fallback if cloud/IP restricted
           deepestCleanEmbedUrl = normalizedKey
           deepestEmbedReferer = currentReferer
           anyHopSucceeded = true
           continue
         }
 
-        val pageResult = runCatching { fetchPageWithMeta(normalizedKey, referer = currentReferer) }
+        val isIframeHop =
+          normalizedKey != source.embedOrPageUrl ||
+            normalizedKey.contains("embed", ignoreCase = true) ||
+            normalizedKey.contains("player", ignoreCase = true) ||
+            normalizedKey.contains("/play/", ignoreCase = true)
+        val pageResult =
+          runCatching { fetchPageWithMeta(normalizedKey, referer = currentReferer, isIframeHop = isIframeHop) }
         val pageResp = pageResult.getOrNull()
         if (pageResp == null) {
-          val errMsg = pageResult.exceptionOrNull()?.message
+          val ex = pageResult.exceptionOrNull()
+          if (ex is CloudflareChallengeException) {
+            lastCloudflareUrl = ex.challengeUrl
+          }
+          val errMsg = ex?.message
           if (!errMsg.isNullOrBlank()) {
             lastServerError = errMsg
           }
@@ -416,7 +539,6 @@ class SiteScraperService {
         val html = pageResp.body
         val hopHeaders = buildStreamHeaders(finalUrl)
 
-        // Record cleanest working embed candidate (prefer real player iframes over the movie article page)
         if (deepestCleanEmbedUrl == null || normalizedKey != source.embedOrPageUrl) {
           deepestCleanEmbedUrl = finalUrl
           deepestEmbedReferer = currentReferer
@@ -433,9 +555,9 @@ class SiteScraperService {
             streamUrl = finalUrl,
             isDirectMedia = true,
             isHls = looksLikeHlsBody || contentType.contains("mpegurl") || AdBlocker.isHlsUrl(finalUrl),
-            headers = buildStreamHeaders(currentReferer),
+            headers = buildStreamHeaders(currentReferer, targetStreamUrl = finalUrl),
             sourceLabel = source.label,
-          )
+          ).also { streamCache.put(cacheKey, it) }
         }
 
         // 0b. Dedicated handler for StreamHLS / AdGate player (037-hddmovies.com -> playlist.streamhls1688.com)
@@ -457,14 +579,15 @@ class SiteScraperService {
         // 1. Direct .m3u8 / .mp4 scan in raw HTML/JS (including relative, JSON-escaped, packed JS, Base64)
         val directCandidates = scanHtmlForDirectStreams(html, finalUrl)
         for (candidate in directCandidates) {
-          if (verifyPlayableStream(candidate, hopHeaders)) {
+          val verifiedHeaders = verifyAndRefineStreamHeaders(candidate, hopHeaders)
+          if (verifiedHeaders != null) {
             return@withContext ResolvedStream(
               streamUrl = candidate,
               isDirectMedia = true,
               isHls = AdBlocker.isHlsUrl(candidate),
-              headers = hopHeaders,
+              headers = verifiedHeaders,
               sourceLabel = source.label,
-            )
+            ).also { streamCache.put(cacheKey, it) }
           }
         }
 
@@ -476,51 +599,61 @@ class SiteScraperService {
             .filter { !AdBlocker.isAdUrl(it) }
             .distinct()
         for (videoSrc in videoSources) {
-          if (verifyPlayableStream(videoSrc, hopHeaders)) {
+          val verifiedHeaders = verifyAndRefineStreamHeaders(videoSrc, hopHeaders)
+          if (verifiedHeaders != null) {
             return@withContext ResolvedStream(
               streamUrl = videoSrc,
               isDirectMedia = true,
               isHls = AdBlocker.isHlsUrl(videoSrc),
-              headers = hopHeaders,
+              headers = verifiedHeaders,
               sourceLabel = source.label,
-            )
+            ).also { streamCache.put(cacheKey, it) }
           }
         }
 
-        // 3. Probe common Thai/Fembed JSON player API (/api/source/<id>) & HLS playlist paths
-        val apiDirectStream = tryFetchEmbedApiSource(finalUrl, currentReferer)
-        if (apiDirectStream != null && verifyPlayableStream(apiDirectStream, hopHeaders)) {
-          return@withContext ResolvedStream(
-            streamUrl = apiDirectStream,
-            isDirectMedia = true,
-            isHls = AdBlocker.isHlsUrl(apiDirectStream),
-            headers = hopHeaders,
-            sourceLabel = source.label,
-          )
+        // 3. Scan same-host player config scripts (<script src="/player.js?t=..."> like NungHD4K play-01.online)
+        val scriptDirectStreams = tryScanSameHostPlayerScripts(doc, finalUrl)
+        for (scriptCandidate in scriptDirectStreams) {
+          val verifiedHeaders = verifyAndRefineStreamHeaders(scriptCandidate, hopHeaders)
+          if (verifiedHeaders != null) {
+            return@withContext ResolvedStream(
+              streamUrl = scriptCandidate,
+              isDirectMedia = true,
+              isHls = AdBlocker.isHlsUrl(scriptCandidate),
+              headers = verifiedHeaders,
+              sourceLabel = source.label,
+            ).also { streamCache.put(cacheKey, it) }
+          }
         }
 
-        // 4. Scan small same-host player config scripts (<script src="...">) for embedded .m3u8/.mp4
-        val scriptDirectStream = tryScanSameHostPlayerScripts(doc, finalUrl)
-        if (scriptDirectStream != null && verifyPlayableStream(scriptDirectStream, hopHeaders)) {
-          return@withContext ResolvedStream(
-            streamUrl = scriptDirectStream,
-            isDirectMedia = true,
-            isHls = AdBlocker.isHlsUrl(scriptDirectStream),
-            headers = hopHeaders,
-            sourceLabel = source.label,
-          )
+        // 4. Probe common Thai/Fembed JSON player API (/api/source/<id>) & HLS playlist paths
+        val apiDirectStream = tryFetchEmbedApiSource(finalUrl, currentReferer)
+        if (apiDirectStream != null) {
+          val verifiedHeaders = verifyAndRefineStreamHeaders(apiDirectStream, hopHeaders)
+          if (verifiedHeaders != null) {
+            return@withContext ResolvedStream(
+              streamUrl = apiDirectStream,
+              isDirectMedia = true,
+              isHls = AdBlocker.isHlsUrl(apiDirectStream),
+              headers = verifiedHeaders,
+              sourceLabel = source.label,
+            ).also { streamCache.put(cacheKey, it) }
+          }
         }
 
         // 5. Enqueue DooPlay / WordPress REST / Halim AJAX player embeds
-        val ajaxEmbeds = tryFetchDooPlayAjaxEmbeds(doc, html, finalUrl)
-        ajaxEmbeds.forEach { embed ->
+        val ajaxOutcome = tryFetchDooPlayAjaxEmbeds(doc, html, finalUrl)
+        if (ajaxOutcome.cloudflareChallengeUrl != null) {
+          lastCloudflareUrl = ajaxOutcome.cloudflareChallengeUrl
+        }
+        ajaxOutcome.embedUrls.forEach { embed ->
           if (embed != finalUrl && embed !in visited) {
             queue.addLast(embed to finalUrl)
           }
         }
 
-        // 6. Enqueue ranked video iframes (allows automatic fallback if iframe #1 has a DB outage)
-        val rankedIframes = extractRankedVideoIframes(doc, finalUrl).map { it.second }.take(3)
+        // 6. Enqueue ranked video iframes (prioritize fast168/player iframes first!)
+        val rankedIframes = extractRankedVideoIframes(doc, finalUrl).map { it.second }.take(4)
         rankedIframes.forEach { iframeUrl ->
           if (iframeUrl != finalUrl && iframeUrl !in visited) {
             queue.addLast(iframeUrl to finalUrl)
@@ -535,8 +668,12 @@ class SiteScraperService {
         }
       }
 
-      // If remote server(s) failed with a WordPress DB outage or HTTP error and no valid player was found,
-      // surface the honest root cause so the user can switch server or switch website profile in 1 click.
+      if (lastCloudflareUrl != null) {
+        throw CloudflareChallengeException(
+          challengeUrl = lastCloudflareUrl!!,
+          message = "เว็บไซต์ปลายทางติดระบบป้องกัน Cloudflare ชั่วคราว กรุณายืนยันตัวตนในแอปเพื่อสตรีมต่อ",
+        )
+      }
       if (!anyHopSucceeded && lastServerError != null) {
         throw IOException(lastServerError)
       }
@@ -544,13 +681,12 @@ class SiteScraperService {
         throw IOException(lastServerError)
       }
 
-      // Return cleanest working player embed URL (HTML player, NOT a direct media stream)
       val fallbackEmbed = stripNonRouterFragment(deepestCleanEmbedUrl ?: source.embedOrPageUrl)
       ResolvedStream(
         streamUrl = fallbackEmbed,
         isDirectMedia = false,
         isHls = false,
-        headers = buildStreamHeaders(deepestEmbedReferer),
+        headers = buildStreamHeaders(deepestEmbedReferer, targetStreamUrl = fallbackEmbed),
         sourceLabel = source.label,
       )
     }
@@ -580,7 +716,7 @@ class SiteScraperService {
         Request.Builder()
           .url(tokenUrl)
           .post(jsonBody.toRequestBody("application/json".toMediaType()))
-          .header("User-Agent", DESKTOP_USER_AGENT)
+          .header("User-Agent", activeUserAgent())
           .header("Referer", "$origin/")
           .header("Origin", origin)
           .header("Accept", "application/json")
@@ -606,8 +742,9 @@ class SiteScraperService {
             rawStream
           }
         val resolved = SafeUrlValidator.resolveUrl(origin, fullStream) ?: return@use null
-        val headers = buildStreamHeaders("$origin/")
-        if (verifyPlayableStream(resolved, headers)) resolved to headers else null
+        val headers = buildStreamHeaders("$origin/", targetStreamUrl = resolved)
+        val verifiedHeaders = verifyAndRefineStreamHeaders(resolved, headers)
+        if (verifiedHeaders != null) resolved to verifiedHeaders else null
       }
     }.getOrNull()
   }
@@ -629,7 +766,7 @@ class SiteScraperService {
       val sReq =
         Request.Builder()
           .url(sessionUrl)
-          .header("User-Agent", DESKTOP_USER_AGENT)
+          .header("User-Agent", activeUserAgent())
           .header("Referer", pageUrl)
           .header("Accept", "application/json")
           .build()
@@ -652,7 +789,7 @@ class SiteScraperService {
           Request.Builder()
             .url(playbackUrl)
             .post(payload.toRequestBody("application/json".toMediaType()))
-            .header("User-Agent", DESKTOP_USER_AGENT)
+            .header("User-Agent", activeUserAgent())
             .header("Referer", pageUrl)
             .header("Origin", origin)
             .header("Accept", "application/json")
@@ -700,12 +837,73 @@ class SiteScraperService {
     return raw.replace("\\", "\\\\").replace("\"", "\\\"")
   }
 
-  private fun buildStreamHeaders(refererUrl: String): Map<String, String> {
+  private fun extractDecodedTicketTarget(url: String): String? {
+    if (!url.contains("target=", ignoreCase = true)) return null
+    val rawTarget =
+      Regex("""[?&]target=([^&#]+)""", RegexOption.IGNORE_CASE)
+        .find(url)
+        ?.groupValues
+        ?.getOrNull(1)
+        ?.trim()
+        ?: return null
+    val urlDecoded = runCatching { URLDecoder.decode(rawTarget, "UTF-8") }.getOrDefault(rawTarget)
+    if (urlDecoded.startsWith("https://", ignoreCase = true) || urlDecoded.startsWith("http://", ignoreCase = true)) {
+      return urlDecoded.takeIf { SafeUrlValidator.isSafeExternalUrl(it) && !AdBlocker.isAdUrl(it) }
+    }
+    val decodedStr = decodeBase64Flexible(urlDecoded)?.trim() ?: return null
+    return decodedStr.takeIf {
+      (it.startsWith("https://", ignoreCase = true) || it.startsWith("http://", ignoreCase = true)) &&
+        SafeUrlValidator.isSafeExternalUrl(it) &&
+        !AdBlocker.isAdUrl(it)
+    }
+  }
+
+  private fun decodeBase64Flexible(input: String): String? {
+    val clean = input.trim().replace('-', '+').replace('_', '/')
+    if (clean.length < 12) return null
+    val padded =
+      when (clean.length % 4) {
+        2 -> "$clean=="
+        3 -> "$clean="
+        1 -> return null
+        else -> clean
+      }
+    // Pure Kotlin RFC 4648 decoder (works identically on Android API 21+ and JVM unit tests)
+    val table = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+    val out = ByteArray((padded.length * 3) / 4)
+    var outIdx = 0
+    var i = 0
+    while (i < padded.length) {
+      val c0 = table.indexOf(padded[i])
+      val c1 = table.indexOf(padded[i + 1])
+      val c2 = if (padded[i + 2] == '=') -2 else table.indexOf(padded[i + 2])
+      val c3 = if (padded[i + 3] == '=') -2 else table.indexOf(padded[i + 3])
+      if (c0 < 0 || c1 < 0 || c2 == -1 || c3 == -1) return null
+      out[outIdx++] = ((c0 shl 2) or (c1 shr 4)).toByte()
+      if (c2 >= 0) {
+        out[outIdx++] = (((c1 and 0x0F) shl 4) or (c2 shr 2)).toByte()
+        if (c3 >= 0) {
+          out[outIdx++] = (((c2 and 0x03) shl 6) or c3).toByte()
+        }
+      }
+      i += 4
+    }
+    return String(out, 0, outIdx, Charsets.UTF_8)
+  }
+
+  private fun buildStreamHeaders(
+    refererUrl: String,
+    targetStreamUrl: String? = null,
+  ): Map<String, String> {
     val origin = extractSiteOrigin(refererUrl)
     return buildMap {
-      put("User-Agent", DESKTOP_USER_AGENT)
+      put("User-Agent", activeUserAgent())
       if (refererUrl.isNotBlank()) put("Referer", refererUrl)
       if (origin.isNotBlank()) put("Origin", origin)
+      val cookieTarget = targetStreamUrl ?: refererUrl
+      if (cookieTarget.isNotBlank()) {
+        WebSessionBridge.getCookieHeader(cookieTarget)?.let { put("Cookie", it) }
+      }
     }
   }
 
@@ -720,6 +918,16 @@ class SiteScraperService {
     }
   }
 
+  private fun isCloudflareChallengeBody(body: String): Boolean {
+    val sample = body.take(8_000).lowercase()
+    return sample.contains("just a moment...") &&
+      (sample.contains("cloudflare") ||
+        sample.contains("cf-browser-verification") ||
+        sample.contains("challenge-platform") ||
+        sample.contains("_cf_chl_opt") ||
+        sample.contains("turnstile"))
+  }
+
   private fun detectServerErrorMessage(body: String, httpCode: Int): String? {
     val sample = body.take(8_000).lowercase()
     return when {
@@ -729,9 +937,8 @@ class SiteScraperService {
         sample.contains("database connection failed") ->
         "เว็บไซต์หรือเซิร์ฟเวอร์ตัวเล่นต้นทางฐานข้อมูลล่ม (Error establishing a database connection) กรุณาเปลี่ยนเซิร์ฟเวอร์ หรือสลับไปใช้โปรไฟล์เว็บอื่น"
 
-      sample.contains("just a moment...") &&
-        (sample.contains("cloudflare") || sample.contains("cf-browser-verification") || sample.contains("challenge-platform")) ->
-        "เว็บไซต์ปลายทางติดระบบป้องกัน Cloudflare ชั่วคราว กรุณาสลับไปใช้โปรไฟล์เว็บอื่น หรือเปิดดูผ่านเบราว์เซอร์"
+      isCloudflareChallengeBody(body) ->
+        "เว็บไซต์ปลายทางติดระบบป้องกัน Cloudflare ชั่วคราว กรุณายืนยันตัวตนในแอปเพื่อสตรีมต่อ"
 
       httpCode == 502 || httpCode == 503 || httpCode == 504 ||
         sample.contains("502 bad gateway") || sample.contains("504 gateway") ->
@@ -744,17 +951,48 @@ class SiteScraperService {
     }
   }
 
+  private fun verifyAndRefineStreamHeaders(
+    streamUrl: String,
+    headers: Map<String, String>,
+  ): Map<String, String>? {
+    if (!SafeUrlValidator.isSafeExternalUrl(streamUrl)) return null
+    val baseWithCookie =
+      if (headers.containsKey("Cookie")) {
+        headers
+      } else {
+        val cookie = WebSessionBridge.getCookieHeader(streamUrl)
+        if (cookie.isNullOrBlank()) headers else headers + ("Cookie" to cookie)
+      }
+    // 1. Try full headers (User-Agent + Referer + Origin + Cookie)
+    if (verifyPlayableStream(streamUrl, baseWithCookie)) return baseWithCookie
+    // 2. Some HLS CDNs reject non-CORS Origin header — retry with Referer only
+    if (baseWithCookie.containsKey("Origin")) {
+      val withoutOrigin = baseWithCookie - "Origin"
+      if (verifyPlayableStream(streamUrl, withoutOrigin)) return withoutOrigin
+    }
+    // 3. Some CDNs reject cross-origin Referer — retry with User-Agent (+ Cookie) only
+    if (baseWithCookie.containsKey("Referer")) {
+      val minimal = baseWithCookie - "Origin" - "Referer"
+      if (verifyPlayableStream(streamUrl, minimal)) return minimal
+    }
+    return null
+  }
+
   private fun verifyPlayableStream(streamUrl: String, headers: Map<String, String>): Boolean {
     if (!SafeUrlValidator.isSafeExternalUrl(streamUrl)) return false
+    val isLikelyHls = AdBlocker.isHlsUrl(streamUrl)
     return runCatching {
       val reqBuilder =
         Request.Builder()
           .url(streamUrl)
-          .header("Range", "bytes=0-1023")
           .header("Accept", "*/*")
+      // Never send Range on HLS playlists (.m3u8 / /manifest): many CDNs return HTTP 416/403 on small text manifests
+      if (!isLikelyHls) {
+        reqBuilder.header("Range", "bytes=0-1023")
+      }
       headers.forEach { (k, v) -> if (v.isNotBlank()) reqBuilder.header(k, v) }
       if (!headers.containsKey("User-Agent")) {
-        reqBuilder.header("User-Agent", DESKTOP_USER_AGENT)
+        reqBuilder.header("User-Agent", activeUserAgent())
       }
 
       okHttpClient.newCall(reqBuilder.build()).execute().use { resp ->
@@ -803,17 +1041,33 @@ class SiteScraperService {
     val body: String,
   )
 
-  private fun fetchPageWithMeta(url: String, referer: String): PageFetchMeta {
+  private fun fetchPageWithMeta(
+    url: String,
+    referer: String,
+    isIframeHop: Boolean = false,
+  ): PageFetchMeta {
     if (!SafeUrlValidator.isSafeExternalUrl(url)) {
       throw IOException("Blocked unsafe URL")
     }
+    val urlHost = SafeUrlValidator.extractHost(url)
+    val refHost = SafeUrlValidator.extractHost(referer)
+    val fetchSite =
+      when {
+        referer.isBlank() || refHost.isBlank() -> "none"
+        urlHost.equals(refHost, ignoreCase = true) -> "same-origin"
+        else -> "cross-site"
+      }
     val request =
       Request.Builder()
         .url(url)
-        .header("User-Agent", DESKTOP_USER_AGENT)
-        .header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+        .header("User-Agent", activeUserAgent())
+        .header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8")
         .header("Accept-Language", "th-TH,th;q=0.9,en-US;q=0.8,en;q=0.7")
-        .header("Referer", referer)
+        .header("Sec-Fetch-Dest", if (isIframeHop) "iframe" else "document")
+        .header("Sec-Fetch-Mode", "navigate")
+        .header("Sec-Fetch-Site", fetchSite)
+        .header("Upgrade-Insecure-Requests", "1")
+        .apply { if (referer.isNotBlank()) header("Referer", referer) }
         .build()
 
     okHttpClient.newCall(request).execute().use { response ->
@@ -822,6 +1076,18 @@ class SiteScraperService {
       val isBinaryVideo = contentType.lowercase().startsWith("video/")
       val bodyText = if (isBinaryVideo) "" else response.body?.string().orEmpty()
       if (!isBinaryVideo) {
+        if (isImunify360Challenge(bodyText)) {
+          val unlocked = solveImunify360Challenge(bodyText, finalUrl)
+          if (unlocked != null) {
+            return PageFetchMeta(finalUrl = finalUrl, contentType = "text/html", body = unlocked)
+          }
+        }
+        if (isCloudflareChallengeBody(bodyText)) {
+          throw CloudflareChallengeException(
+            challengeUrl = finalUrl,
+            message = "เว็บไซต์ปลายทางติดระบบป้องกัน Cloudflare ชั่วคราว กรุณายืนยันตัวตนในแอปเพื่อสตรีมต่อ",
+          )
+        }
         detectServerErrorMessage(bodyText, response.code)?.let { err ->
           throw IOException(err)
         }
@@ -853,7 +1119,7 @@ class SiteScraperService {
             Request.Builder()
               .url(apiUrl)
               .post(body)
-              .header("User-Agent", DESKTOP_USER_AGENT)
+              .header("User-Agent", activeUserAgent())
               .header("Referer", embedUrl)
               .header("Origin", origin)
               .header("X-Requested-With", "XMLHttpRequest")
@@ -885,9 +1151,9 @@ class SiteScraperService {
     return null
   }
 
-  private fun tryScanSameHostPlayerScripts(doc: Document, pageUrl: String): String? {
+  private fun tryScanSameHostPlayerScripts(doc: Document, pageUrl: String): List<String> {
     val pageHost = SafeUrlValidator.extractHost(pageUrl)
-    if (pageHost.isBlank()) return null
+    if (pageHost.isBlank()) return emptyList()
     val candidateScripts =
       doc.select("script[src]")
         .mapNotNull { SafeUrlValidator.resolveUrl(pageUrl, it.attr("src")) }
@@ -901,19 +1167,40 @@ class SiteScraperService {
             !lower.contains("wp-includes")
         }
         .distinct()
-        .take(2)
+        .take(3)
 
+    val foundAll = mutableListOf<String>()
     for (scriptUrl in candidateScripts) {
-      val scriptBody = runCatching { fetchHtml(scriptUrl, referer = pageUrl) }.getOrNull() ?: continue
-      if (scriptBody.length > 200_000) continue
-      val found = scanHtmlForDirectStream(scriptBody, pageUrl)
-      if (found != null) return found
+      val scriptBody =
+        runCatching {
+          val req =
+            Request.Builder()
+              .url(scriptUrl)
+              .header("User-Agent", activeUserAgent())
+              .header("Accept", "*/*")
+              .header("Referer", pageUrl)
+              .header("Sec-Fetch-Dest", "script")
+              .header("Sec-Fetch-Mode", "no-cors")
+              .header("Sec-Fetch-Site", "same-origin")
+              .build()
+          okHttpClient.newCall(req).execute().use { resp ->
+            if (!resp.isSuccessful) "" else resp.body?.string().orEmpty()
+          }
+        }.getOrNull().orEmpty()
+      if (scriptBody.isBlank() || scriptBody.length > 260_000) continue
+      foundAll.addAll(scanHtmlForDirectStreams(scriptBody, pageUrl))
     }
-    return null
+    return foundAll.distinct()
   }
 
-  private fun tryFetchDooPlayAjaxEmbeds(doc: Document, rawHtml: String, pageUrl: String): List<String> {
+  private data class AjaxEmbedOutcome(
+    val embedUrls: List<String>,
+    val cloudflareChallengeUrl: String? = null,
+  )
+
+  private fun tryFetchDooPlayAjaxEmbeds(doc: Document, rawHtml: String, pageUrl: String): AjaxEmbedOutcome {
     val results = mutableListOf<String>()
+    var cloudflareChallengeUrl: String? = null
     val siteRoot = extractSiteRoot(pageUrl)
 
     // 1. DooPlay options (modern REST /wp-json/dooplayer/v2/... AND legacy admin-ajax.php)
@@ -933,12 +1220,17 @@ class SiteScraperService {
             val req =
               Request.Builder()
                 .url(restUrl)
-                .header("User-Agent", DESKTOP_USER_AGENT)
+                .header("User-Agent", activeUserAgent())
                 .header("Referer", pageUrl)
                 .build()
             okHttpClient.newCall(req).execute().use { resp ->
+              val text = resp.body?.string().orEmpty()
+              if (isCloudflareChallengeBody(text)) {
+                cloudflareChallengeUrl = pageUrl
+                return@use null
+              }
               if (!resp.isSuccessful) return@use null
-              extractEmbedUrlFromAjaxResponse(resp.body?.string().orEmpty(), pageUrl)
+              extractEmbedUrlFromAjaxResponse(text, pageUrl)
             }
           }.getOrNull()
         if (fromRest != null) {
@@ -963,64 +1255,112 @@ class SiteScraperService {
               Request.Builder()
                 .url(ajaxUrl)
                 .post(body)
-                .header("User-Agent", DESKTOP_USER_AGENT)
+                .header("User-Agent", activeUserAgent())
                 .header("Referer", pageUrl)
                 .header("X-Requested-With", "XMLHttpRequest")
                 .build()
             okHttpClient.newCall(request).execute().use { resp ->
+              val text = resp.body?.string().orEmpty()
+              if (isCloudflareChallengeBody(text)) {
+                cloudflareChallengeUrl = pageUrl
+                return@use null
+              }
               if (!resp.isSuccessful) return@use null
-              extractEmbedUrlFromAjaxResponse(resp.body?.string().orEmpty(), pageUrl)
+              extractEmbedUrlFromAjaxResponse(text, pageUrl)
             }
           }.getOrNull()
         if (fromAjax != null) results.add(fromAjax)
       }
     }
 
-    // 2. HaLimMovies 5.x AJAX player (used by 123-hdr.com & Thai HaLim themes)
+    // 2. HaLimMovies 5.x AJAX player (used by 123-hdr.com & Thai HaLim themes via halim_cfg + body[data-nonce])
     val halimOption =
       doc.selectFirst("span.halim-btn[data-post-id], [data-post-id][data-episode], [data-episode][data-postid], .halim-btn[data-postid]")
-    if (halimOption != null) {
-      val postId = halimOption.attr("data-post-id").ifBlank { halimOption.attr("data-postid") }.trim()
-      val episode = halimOption.attr("data-episode").trim().ifBlank { "0" }
-      val server = halimOption.attr("data-server").trim().ifBlank { "1" }
+    val halimCfgJson =
+      Regex("""halim_cfg\s*=\s*(\{[^\r\n]+\})""").find(rawHtml)?.groupValues?.get(1).orEmpty()
+    if (halimOption != null || halimCfgJson.isNotBlank()) {
+      fun extractCfgIntOrString(key: String): String {
+        if (halimCfgJson.isBlank()) return ""
+        return extractJsonStringField(halimCfgJson, key)
+          ?: Regex(""""$key"\s*:\s*(\d+)""").find(halimCfgJson)?.groupValues?.getOrNull(1).orEmpty()
+      }
+      val postId =
+        halimOption?.attr("data-post-id").orEmpty()
+          .ifBlank { halimOption?.attr("data-postid").orEmpty() }
+          .ifBlank { extractCfgIntOrString("post_id") }
+          .trim()
+      val epFromUrl = Regex("""-ep-(\d+)""", RegexOption.IGNORE_CASE).find(pageUrl)?.groupValues?.get(1)
+      val episode =
+        halimOption?.attr("data-episode").orEmpty().trim()
+          .ifBlank { extractCfgIntOrString("episode").trim() }
+          .ifBlank { epFromUrl ?: "0" }
+      val server =
+        halimOption?.attr("data-server").orEmpty().trim()
+          .ifBlank { extractCfgIntOrString("server").trim() }
+          .ifBlank { "1" }
       val nonce =
-        Regex("""ajax_player\s*=\s*\{[^}]*"nonce"\s*:\s*"([^"]+)"""").find(rawHtml)?.groupValues?.get(1).orEmpty()
-      val themeAjaxUrl =
-        Regex("""ajax_player\s*=\s*\{[^}]*"url"\s*:\s*"([^"]+)"""").find(rawHtml)?.groupValues?.get(1)
-          ?.replace("\\/", "/")
-          ?.takeIf { SafeUrlValidator.isSafeExternalUrl(it) }
-          ?: "${siteRoot}wp-admin/admin-ajax.php"
+        doc.selectFirst("body")?.attr("data-nonce").orEmpty().trim()
+          .ifBlank {
+            Regex("""ajax_player\s*=\s*\{[^}]*"nonce"\s*:\s*"([^"]+)"""").find(rawHtml)?.groupValues?.get(1).orEmpty()
+          }
 
-      if (postId.isNotBlank() && SafeUrlValidator.isSafeExternalUrl(themeAjaxUrl)) {
-        val fromHalim =
-          runCatching {
-            val formBuilder =
-              FormBody.Builder()
-                .add("action", "halim_ajax_player")
-                .add("episode", episode)
-                .add("server", server)
-                .add("postid", postId)
-            if (nonce.isNotBlank()) formBuilder.add("nonce", nonce)
-            val req =
-              Request.Builder()
-                .url(themeAjaxUrl)
-                .post(formBuilder.build())
-                .header("User-Agent", DESKTOP_USER_AGENT)
-                .header("Referer", pageUrl)
-                .header("Origin", extractSiteOrigin(pageUrl))
-                .header("X-Requested-With", "XMLHttpRequest")
-                .build()
-            okHttpClient.newCall(req).execute().use { resp ->
-              if (!resp.isSuccessful) return@use null
-              val text = resp.body?.string().orEmpty()
-              scanHtmlForDirectStream(text, pageUrl) ?: extractEmbedUrlFromAjaxResponse(text, pageUrl)
-            }
-          }.getOrNull()
-        if (fromHalim != null) results.add(fromHalim)
+      val endpointCandidates =
+        buildList {
+          extractJsonStringField(halimCfgJson, "player_url")?.takeIf { SafeUrlValidator.isSafeExternalUrl(it) }?.let { add(it) }
+          extractJsonStringField(halimCfgJson, "ajax_url")?.takeIf { SafeUrlValidator.isSafeExternalUrl(it) }?.let { add(it) }
+          Regex("""ajax_player\s*=\s*\{[^}]*"url"\s*:\s*"([^"]+)"""").find(rawHtml)?.groupValues?.get(1)
+            ?.replace("\\/", "/")
+            ?.takeIf { SafeUrlValidator.isSafeExternalUrl(it) }
+            ?.let { add(it) }
+          add("${siteRoot}wp-admin/admin-ajax.php")
+        }.distinct()
+
+      if (postId.isNotBlank()) {
+        for (endpoint in endpointCandidates) {
+          if (!SafeUrlValidator.isSafeExternalUrl(endpoint)) continue
+          val fromHalim =
+            runCatching {
+              val formBuilder =
+                FormBody.Builder()
+                  .add("action", "halim_ajax_player")
+                  .add("episode", episode)
+                  .add("server", server)
+                  .add("postid", postId)
+              if (nonce.isNotBlank()) formBuilder.add("nonce", nonce)
+              val req =
+                Request.Builder()
+                  .url(endpoint)
+                  .post(formBuilder.build())
+                  .header("User-Agent", activeUserAgent())
+                  .header("Referer", pageUrl)
+                  .header("Origin", extractSiteOrigin(pageUrl))
+                  .header("X-Requested-With", "XMLHttpRequest")
+                  .header("Sec-Fetch-Dest", "empty")
+                  .header("Sec-Fetch-Mode", "cors")
+                  .header("Sec-Fetch-Site", "same-origin")
+                  .build()
+              okHttpClient.newCall(req).execute().use { resp ->
+                val text = resp.body?.string().orEmpty()
+                if (isCloudflareChallengeBody(text)) {
+                  cloudflareChallengeUrl = pageUrl
+                  return@use null
+                }
+                if (!resp.isSuccessful) return@use null
+                scanHtmlForDirectStream(text, pageUrl) ?: extractEmbedUrlFromAjaxResponse(text, pageUrl)
+              }
+            }.getOrNull()
+          if (fromHalim != null) {
+            results.add(fromHalim)
+            break
+          }
+        }
       }
     }
 
-    return results.distinct()
+    return AjaxEmbedOutcome(
+      embedUrls = results.distinct(),
+      cloudflareChallengeUrl = cloudflareChallengeUrl,
+    )
   }
 
   private fun extractEmbedUrlFromAjaxResponse(respText: String, pageUrl: String): String? {
@@ -1054,22 +1394,204 @@ class SiteScraperService {
     if (!SafeUrlValidator.isSafeExternalUrl(url)) {
       throw IOException("Blocked unsafe URL")
     }
+    val urlHost = SafeUrlValidator.extractHost(url)
+    val refHost = SafeUrlValidator.extractHost(referer)
+    val fetchSite =
+      when {
+        referer.isBlank() || refHost.isBlank() -> "none"
+        urlHost.equals(refHost, ignoreCase = true) -> "same-origin"
+        else -> "cross-site"
+      }
     val request =
       Request.Builder()
         .url(url)
-        .header("User-Agent", DESKTOP_USER_AGENT)
-        .header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+        .header("User-Agent", activeUserAgent())
+        .header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8")
         .header("Accept-Language", "th-TH,th;q=0.9,en-US;q=0.8,en;q=0.7")
-        .header("Referer", referer)
+        .header("Sec-Fetch-Dest", "document")
+        .header("Sec-Fetch-Mode", "navigate")
+        .header("Sec-Fetch-Site", fetchSite)
+        .header("Upgrade-Insecure-Requests", "1")
+        .apply { if (referer.isNotBlank()) header("Referer", referer) }
         .build()
 
     okHttpClient.newCall(request).execute().use { response ->
+      val finalUrl = response.request.url.toString()
       val body = response.body?.string().orEmpty()
+      if (isImunify360Challenge(body)) {
+        val unlocked = solveImunify360Challenge(body, finalUrl)
+        if (unlocked != null) return unlocked
+      }
+      if (isCloudflareChallengeBody(body)) {
+        throw CloudflareChallengeException(
+          challengeUrl = finalUrl,
+          message = "เว็บไซต์ปลายทางติดระบบป้องกัน Cloudflare ชั่วคราว กรุณายืนยันตัวตนในแอปเพื่อสตรีมต่อ",
+        )
+      }
       detectServerErrorMessage(body, response.code)?.let { err ->
         throw IOException(err)
       }
       return body
     }
+  }
+
+  /**
+   * Pure-Kotlin solver for Imunify360 WebShield JS challenges ("One moment, please..." + wsidchk).
+   * Evaluates the deterministic integer sum + string-table id without WebView or JS engines,
+   * stores the WebShield cookie in memoryCookieJar, and returns the unlocked page HTML.
+   */
+  private fun isImunify360Challenge(html: String): Boolean {
+    return html.contains("One moment, please...", ignoreCase = true) &&
+      html.contains("wsidchk") &&
+      html.contains("pdata")
+  }
+
+  private fun solveImunify360Challenge(html: String, targetUrl: String): String? {
+    return runCatching {
+      val origin = extractSiteOrigin(targetUrl)
+      if (origin.isBlank()) return@runCatching null
+
+      val doc = Jsoup.parse(html)
+      val script = doc.select("script").map { it.data() }.maxByOrNull { it.length }.orEmpty()
+      if (script.isBlank()) return@runCatching null
+
+      // 1. Parse the two JSFuck integer expressions U and z -> wsidchk = U + z
+      val nums =
+        Regex("""=\+\((\([^,;\r\n]+\))\)""")
+          .findAll(script)
+          .mapNotNull { evalJsFuckInt(it.groupValues[1]) }
+          .toList()
+      if (nums.size < 2) return@runCatching null
+      val wsidchk = nums[0] + nums[1]
+
+      // 2. Parse action path and pdata
+      val actionPath =
+        Regex("""'(/[a-zA-Z0-9]{16,64})'""").find(script)?.groupValues?.get(1) ?: return@runCatching null
+      val pdata =
+        Regex("""'pdata'\s*,\s*[a-zA-Z0-9_$]+\s*=\s*'([^']+)'""").find(script)?.groupValues?.get(1)
+          ?: URLEncoder.encode(targetUrl, "UTF-8")
+
+      // 3. Parse obfuscated string table L, decoder offset, and find exact rotation shift
+      val arrMatch = Regex("""var\s+[a-zA-Z0-9_$]+\s*=\s*\[((?:'[^']*'(?:\s*,\s*)?)+)\]""").find(script)
+        ?: return@runCatching null
+      val stringList =
+        Regex("""'([^']*)'""").findAll(arrMatch.groupValues[1]).map { it.groupValues[1] }.toList()
+      if (stringList.isEmpty()) return@runCatching null
+
+      val offsetHex =
+        Regex("""=\s*[a-zA-Z0-9_$]+\s*-\s*(0x[0-9a-fA-F]+)""").find(script)?.groupValues?.get(1)
+          ?: return@runCatching null
+      val baseOffset = offsetHex.removePrefix("0x").toIntOrNull(16) ?: return@runCatching null
+
+      // Parse object-scoped constant lookup maps (e.g., a0m={N:0x..., J:0x..., j:0x...})
+      val constMap = mutableMapOf<String, Int>()
+      Regex("""([a-zA-Z0-9_$]+)\s*=\s*\{([^{}]{4,1200})\}""").findAll(script).forEach { objMatch ->
+        val objName = objMatch.groupValues[1]
+        val body = objMatch.groupValues[2]
+        Regex("""([a-zA-Z0-9_$]+)\s*:\s*(0x[0-9a-fA-F]+)""").findAll(body).forEach { propMatch ->
+          val prop = propMatch.groupValues[1]
+          val v = propMatch.groupValues[2].removePrefix("0x").toIntOrNull(16)
+          if (v != null) {
+            constMap["$objName.$prop"] = v
+            constMap.putIfAbsent(prop, v)
+          }
+        }
+      }
+
+      val elsePart = script.substringAfterLast("else ")
+      // Find ts inside elsePart (10-digit timestamp assigned to O[...])
+      val ts =
+        Regex("""'(\d{10})'""").find(elsePart)?.groupValues?.get(1)
+          ?: return@runCatching null
+
+      // Determine exact rotation shift by locating the decoder arg that maps to "name" (e.g. [b(0x215)]='id')
+      val nameArgToken =
+        Regex("""\[[a-zA-Z0-9_$]+\(([^)]+)\)\]\s*=\s*'id'""").find(elsePart)?.groupValues?.get(1)?.trim()
+          ?: Regex("""\[[a-zA-Z0-9_$]+\(([^)]+)\)\]\s*=\s*'ts'""").find(elsePart)?.groupValues?.get(1)?.trim()
+          ?: return@runCatching null
+      val nameArgVal = resolveObfArg(nameArgToken, constMap) ?: return@runCatching null
+      val nameIdx = stringList.indexOf("name")
+      if (nameIdx < 0) return@runCatching null
+      val shift = ((nameIdx - (nameArgVal - baseOffset)) % stringList.size + stringList.size) % stringList.size
+
+      fun lookup(argVal: Int): String {
+        val rawIdx = argVal - baseOffset + shift
+        val idx = ((rawIdx % stringList.size) + stringList.size) % stringList.size
+        return stringList[idx]
+      }
+
+      // Extract the expression right after V[...]='id',V[...]=<expr>,V[...]
+      val idExprMatch =
+        Regex("""='id'\s*,\s*[a-zA-Z0-9_$]+\[[^\]]+\]\s*=\s*([^,;]+)""").find(elsePart)
+          ?: return@runCatching null
+      val idExpr = idExprMatch.groupValues[1]
+      val hexId =
+        idExpr.split("+").joinToString("") { part ->
+          val trimmedPart = part.trim()
+          when {
+            trimmedPart.startsWith("'") && trimmedPart.endsWith("'") ->
+              trimmedPart.substring(1, trimmedPart.length - 1)
+            trimmedPart.contains("(") && trimmedPart.contains(")") -> {
+              val inner = trimmedPart.substringAfter("(").substringBeforeLast(")").trim()
+              val argVal = resolveObfArg(inner, constMap)
+              if (argVal != null) lookup(argVal) else ""
+            }
+            else -> ""
+          }
+        }
+      if (hexId.length < 16) return@runCatching null
+
+      val verifyUrl =
+        "$origin$actionPath?wsidchk=$wsidchk&pdata=$pdata&id=$hexId&ts=$ts&cttl=0"
+      if (!SafeUrlValidator.isSafeExternalUrl(verifyUrl)) return@runCatching null
+
+      val verifyReq =
+        Request.Builder()
+          .url(verifyUrl)
+          .header("User-Agent", activeUserAgent())
+          .header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+          .header("Accept-Language", "th-TH,th;q=0.9,en-US;q=0.8,en;q=0.7")
+          .header("Referer", targetUrl)
+          .header("Sec-Fetch-Dest", "document")
+          .header("Sec-Fetch-Mode", "navigate")
+          .header("Sec-Fetch-Site", "same-origin")
+          .build()
+
+      okHttpClient.newCall(verifyReq).execute().use { resp ->
+        val unlockedBody = resp.body?.string().orEmpty()
+        if (resp.isSuccessful && !isImunify360Challenge(unlockedBody) && unlockedBody.length > 1000) {
+          unlockedBody
+        } else {
+          null
+        }
+      }
+    }.getOrNull()
+  }
+
+  private fun resolveObfArg(token: String, constMap: Map<String, Int>): Int? {
+    val clean = token.trim()
+    if (clean.startsWith("0x", ignoreCase = true)) {
+      return clean.substring(2).toIntOrNull(16)
+    }
+    clean.toIntOrNull()?.let { return it }
+    constMap[clean]?.let { return it }
+    if (clean.contains(".")) {
+      val prop = clean.substringAfterLast(".")
+      return constMap[prop]
+    }
+    return null
+  }
+
+  private fun evalJsFuckInt(expr: String): Long? {
+    val groupRegex = Regex("""\(([^()]+)\)""")
+    val digits = StringBuilder()
+    for (m in groupRegex.findAll(expr)) {
+      val g = m.groupValues[1]
+      if (!g.contains("[]")) continue
+      val ones = Regex("""!\+\[\]|!!\[\]""").findAll(g).count()
+      if (ones in 0..9) digits.append(ones)
+    }
+    return digits.toString().toLongOrNull()
   }
 
   private fun extractCategories(doc: Document, baseUrl: String): List<SiteCategory> {
@@ -1365,6 +1887,8 @@ class SiteScraperService {
     val tabAndEpSelectors =
       listOf(
         ".halim-list-eps a[href]",
+        "#halim-list-server a[href]",
+        "a[href*='-ep-']",
         ".episodios a[href]",
         ".episode-list a[href]",
         ".list-episode a[href]",

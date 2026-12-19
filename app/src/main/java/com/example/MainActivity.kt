@@ -1,5 +1,7 @@
 package com.example
 
+import android.content.Intent
+import android.net.Uri
 import android.os.Bundle
 import android.view.KeyEvent as AndroidKeyEvent
 import androidx.activity.ComponentActivity
@@ -43,6 +45,8 @@ import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material.icons.rounded.Category
 import androidx.compose.material.icons.rounded.ChevronRight
+import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Favorite
 import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.Home
@@ -50,10 +54,11 @@ import androidx.compose.material.icons.rounded.Language
 import androidx.compose.material.icons.rounded.Menu
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Settings
+import androidx.compose.material.icons.rounded.SystemUpdate
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.DrawerValue
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalDrawerSheet
 import androidx.compose.material3.ModalNavigationDrawer
@@ -80,6 +85,7 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
@@ -90,8 +96,13 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.example.data.local.SiteProfileEntity
 import com.example.data.model.SiteCategory
+import com.example.data.network.AppUpdateCheckResult
+import com.example.data.network.SafeUrlValidator
+import com.example.ui.components.CinemaActionButton
 import com.example.ui.components.CinemaBadge
 import com.example.ui.components.CinemaRemoteIconButton
+import com.example.ui.components.InAppExtractorMode
+import com.example.ui.components.InAppStreamExtractorOverlay
 import com.example.ui.screens.CategoriesScreen
 import com.example.ui.screens.CinemaPlayerScreen
 import com.example.ui.screens.FavoritesScreen
@@ -237,12 +248,15 @@ fun DooTVApp(viewModel: CineBeamViewModel = viewModel()) {
   val continueWatching by viewModel.continueWatching.collectAsStateWithLifecycle()
   val favorites by viewModel.favorites.collectAsStateWithLifecycle()
   val updateCheckState by viewModel.updateCheckState.collectAsStateWithLifecycle()
+  val startupUpdatePopup by viewModel.startupUpdatePopup.collectAsStateWithLifecycle()
+  val context = LocalContext.current
 
   val activeDetailPreview by viewModel.activeDetailPreview.collectAsStateWithLifecycle()
   val detailState by viewModel.detailState.collectAsStateWithLifecycle()
   val detailSelectedTrack by viewModel.detailSelectedTrack.collectAsStateWithLifecycle()
   val activeHistoryForDetail by viewModel.activeHistoryForDetail.collectAsStateWithLifecycle()
   val playerSession by viewModel.playerSession.collectAsStateWithLifecycle()
+  val cloudflareVerifyUrl by viewModel.cloudflareVerifyUrl.collectAsStateWithLifecycle()
 
   val categories = (homeState as? UiLoadState.Success)?.data?.categories.orEmpty()
   val activeProfile =
@@ -253,6 +267,25 @@ fun DooTVApp(viewModel: CineBeamViewModel = viewModel()) {
         }
         ?: siteProfiles.firstOrNull()
     }
+
+  // Automatic Startup Update Pop-up Dialog (shown immediately when a newer release is available)
+  val availableUpdate = startupUpdatePopup
+  if (availableUpdate != null && playerSession == null) {
+    StartupUpdateDialog(
+      update = availableUpdate,
+      onDownloadAndInstall = {
+        val url = availableUpdate.downloadUrl
+        if (url.startsWith("https://", ignoreCase = true) && SafeUrlValidator.isSafeExternalUrl(url)) {
+          runCatching {
+            val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url))
+            context.startActivity(intent)
+          }
+        }
+        viewModel.dismissStartupUpdatePopup()
+      },
+      onDismiss = { viewModel.dismissStartupUpdatePopup() },
+    )
+  }
 
   BoxWithConstraints(
     modifier =
@@ -268,7 +301,23 @@ fun DooTVApp(viewModel: CineBeamViewModel = viewModel()) {
     // Compact Portrait Phone (< 600.dp) uses a Side Drawer for Categories/Profiles + Bottom Navigation Bar.
     val isWideLayout = maxWidth >= 600.dp
 
-    // 1. Fullscreen Cinema Video Player (100% Native Media3 ExoPlayer + VLC/MX external handoff)
+    // 0. Fullscreen In-App Cloudflare Site Verification Overlay (syncs cf_clearance back to OkHttp)
+    val pendingCfUrl = cloudflareVerifyUrl
+    if (pendingCfUrl != null && playerSession == null) {
+      Box(modifier = Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing)) {
+        InAppStreamExtractorOverlay(
+          targetUrl = pendingCfUrl,
+          refererUrl = pendingCfUrl,
+          title = "ยืนยัน Cloudflare • ${activeProfile?.name ?: "DooTV"}",
+          mode = InAppExtractorMode.VERIFY_CLOUDFLARE_SITE,
+          onCloudflareVerified = { viewModel.onCloudflareSiteVerified() },
+          onClose = { viewModel.dismissCloudflareVerify() },
+        )
+      }
+      return@BoxWithConstraints
+    }
+
+    // 1. Fullscreen Cinema Video Player (100% Native Media3 ExoPlayer + VLC/MX external handoff + In-App Extractor)
     val currentPlayer = playerSession
     if (currentPlayer != null) {
       CinemaPlayerScreen(
@@ -278,6 +327,8 @@ fun DooTVApp(viewModel: CineBeamViewModel = viewModel()) {
         preferredPlayer = settings.preferredPlayer,
         onSwitchAudioTrack = { track -> viewModel.switchPlayerAudioTrack(track) },
         onSwitchSource = { source, keepPos -> viewModel.switchPlayerSource(source, keepPos) },
+        onStreamCaptured = { url, headers -> viewModel.onSnifferCapturedStream(url, headers) },
+        onRetryAfterVerify = { viewModel.retryCurrentPlaybackAfterVerification() },
         onSaveProgress = { pos, dur -> viewModel.savePlaybackProgress(pos, dur) },
         onClose = { pos, dur -> viewModel.closePlayer(pos, dur) },
         onOpenProfiles = { pos, dur ->
@@ -844,6 +895,7 @@ private fun PrimaryTabContent(
         onCategoryClick = { cat -> viewModel.openCategoryFromSide(cat) },
         onOpenProfiles = { viewModel.selectTab(PrimaryTab.PROFILES) },
         onOpenFavorites = { viewModel.selectTab(PrimaryTab.FAVORITES) },
+        onVerifyCloudflare = { cfUrl -> viewModel.openCloudflareVerify(cfUrl) },
       )
     }
 
@@ -912,12 +964,100 @@ private fun PrimaryTabContent(
         activeProfile = activeProfile,
         updateCheckState = updateCheckState,
         isWideLayout = isWideLayout,
-        onSaveSettings = { audio, adBlock, updateUrl, preferredPlayer ->
-          viewModel.saveSettings(audio, adBlock, updateUrl, preferredPlayer)
+        onSaveSettings = { audio, adBlock, preferredPlayer ->
+          viewModel.saveSettings(audio, adBlock, preferredPlayer)
         },
-        onCheckUpdate = { url -> viewModel.checkForUpdate(url) },
+        onCheckUpdate = { viewModel.checkForUpdate(silent = false) },
         onOpenProfiles = { viewModel.selectTab(PrimaryTab.PROFILES) },
       )
     }
   }
+}
+
+@Composable
+private fun StartupUpdateDialog(
+  update: AppUpdateCheckResult.UpdateAvailable,
+  onDownloadAndInstall: () -> Unit,
+  onDismiss: () -> Unit,
+) {
+  val downloadFocusRequester = remember { FocusRequester() }
+  LaunchedEffect(Unit) {
+    runCatching { downloadFocusRequester.requestFocus() }
+  }
+
+  AlertDialog(
+    onDismissRequest = onDismiss,
+    containerColor = ObsidianCard,
+    titleContentColor = TheaterSnow,
+    textContentColor = TheaterSnow,
+    icon = {
+      Icon(
+        imageVector = Icons.Rounded.SystemUpdate,
+        contentDescription = null,
+        tint = EmeraldLive,
+        modifier = Modifier.size(34.dp),
+      )
+    },
+    title = {
+      Text(
+        text = "พบอัปเดต DooTV เวอร์ชันใหม่",
+        style = MaterialTheme.typography.headlineSmall,
+        color = TheaterSnow,
+        fontWeight = FontWeight.Bold,
+      )
+    },
+    text = {
+      Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        Row(
+          horizontalArrangement = Arrangement.spacedBy(8.dp),
+          verticalAlignment = Alignment.CenterVertically,
+        ) {
+          CinemaBadge(
+            text = "ปัจจุบัน v${BuildConfig.VERSION_NAME}",
+            containerColor = ObsidianVoid,
+            contentColor = TheaterSilver,
+          )
+          CinemaBadge(
+            text = "ใหม่ v${update.latestVersionName}",
+            containerColor = EmeraldLive,
+            contentColor = ObsidianVoid,
+          )
+        }
+        if (update.releaseNotes.isNotBlank()) {
+          Text(
+            text = update.releaseNotes,
+            style = MaterialTheme.typography.bodyMedium,
+            color = TheaterSnow.copy(alpha = 0.9f),
+            maxLines = 6,
+            overflow = TextOverflow.Ellipsis,
+          )
+        }
+        Text(
+          text = "ต้องการดาวน์โหลดและติดตั้งเวอร์ชันใหม่เลยหรือไม่?",
+          style = MaterialTheme.typography.bodySmall,
+          color = TheaterSilver,
+        )
+      }
+    },
+    confirmButton = {
+      CinemaActionButton(
+        text = "ดาวน์โหลดและติดตั้ง",
+        icon = Icons.Rounded.Download,
+        primary = true,
+        onClick = onDownloadAndInstall,
+        modifier =
+          Modifier.focusRequester(downloadFocusRequester)
+            .testTag("startup_update_confirm_button"),
+      )
+    },
+    dismissButton = {
+      CinemaActionButton(
+        text = "ยกเลิก",
+        icon = Icons.Rounded.Close,
+        primary = false,
+        onClick = onDismiss,
+        modifier = Modifier.testTag("startup_update_cancel_button"),
+      )
+    },
+  )
 }

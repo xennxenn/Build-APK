@@ -78,7 +78,7 @@
     <string name="player_native_mode">โหมด ExoPlayer HD</string>
     <string name="player_next_episode">ตอนถัดไป</string>
     <string name="player_prev_episode">ตอนก่อนหน้า</string>
-    <string name="player_error_extract">ไม่สามารถดึงวิดีโอจากเซิร์ฟเวอร์นี้ได้ ลองสลับเซิร์ฟเวอร์หรือสลับเป็นโหมดตัวเล่นเว็บ</string>
+    <string name="player_error_extract">ไม่สามารถดึงวิดีโอจากเซิร์ฟเวอร์นี้ได้ กรุณาลองเปลี่ยนเซิร์ฟเวอร์ หรือสลับโปรไฟล์เว็บอื่น</string>
 
     <!-- Settings & Update -->
     <string name="settings_title">ตั้งค่าและอัปเดตแอป</string>
@@ -88,8 +88,7 @@
     <string name="settings_projector_remote_guide">คู่มือการใช้รีโมททีวี / โปรเจคเตอร์</string>
     <string name="settings_save">บันทึกการตั้งค่า</string>
     <string name="settings_saved_toast">บันทึกการตั้งค่าเรียบร้อย</string>
-    <string name="update_section_title">อัปเดตเวอร์ชัน DooTV ผ่านแอป</string>
-    <string name="update_url_label">URL ตรวจสอบอัปเดต (GitHub Releases API หรือไฟล์ version.json)</string>
-    <string name="update_check_button">ตรวจสอบเวอร์ชันใหม่</string>
-    <string name="update_open_download">ดาวน์โหลดและอัปเดตเลย</string>
+    <string name="update_section_title">อัปเดตเวอร์ชัน DooTV อัตโนมัติ</string>
+    <string name="update_check_button">ตรวจสอบเวอร์ชันใหม่ตอนนี้</string>
+    <string name="update_open_download">ดาวน์โหลดและติดตั้งเลย</string>
 </resources>

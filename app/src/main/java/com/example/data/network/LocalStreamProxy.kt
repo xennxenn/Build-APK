@@ -143,7 +143,7 @@ object LocalStreamProxy {
         if (v.isNotBlank()) reqBuilder.header(k, v)
       }
       if (config?.headers?.containsKey("User-Agent") != true) {
-        reqBuilder.header("User-Agent", SiteScraperService.DESKTOP_USER_AGENT)
+        reqBuilder.header("User-Agent", WebSessionBridge.getEffectiveUserAgent())
       }
       if (!rangeHeader.isNullOrBlank()) {
         reqBuilder.header("Range", rangeHeader)
@@ -155,7 +155,7 @@ object LocalStreamProxy {
           val contentType = upstream.header("Content-Type") ?: "application/octet-stream"
           val isPlaylist =
             contentType.contains("mpegurl", ignoreCase = true) ||
-              targetUrl.substringBefore("?").endsWith(".m3u8", ignoreCase = true)
+              AdBlocker.isHlsUrl(targetUrl)
 
           if (isPlaylist && upstream.isSuccessful) {
             val rawPlaylist = upstream.body?.string().orEmpty()

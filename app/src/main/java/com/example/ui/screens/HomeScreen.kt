@@ -24,6 +24,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Language
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Security
 import androidx.compose.material.icons.rounded.WifiOff
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
@@ -84,6 +85,7 @@ fun HomeScreen(
   onCategoryClick: (SiteCategory) -> Unit,
   onOpenProfiles: () -> Unit,
   onOpenFavorites: () -> Unit,
+  onVerifyCloudflare: (String) -> Unit = {},
   modifier: Modifier = Modifier,
 ) {
   val horizontalPad = if (isWideLayout) 28.dp else 16.dp
@@ -138,13 +140,28 @@ fun HomeScreen(
             color = MaterialTheme.colorScheme.onSurfaceVariant,
             textAlign = TextAlign.Center,
           )
+          val cfTargetUrl =
+            homeState.cloudflareUrl
+              ?: if (homeState.message.contains("Cloudflare", ignoreCase = true)) activeProfile?.baseUrl else null
           Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+            if (!cfTargetUrl.isNullOrBlank()) {
+              CinemaActionButton(
+                text = "ยืนยัน Cloudflare ในแอป",
+                icon = Icons.Rounded.Security,
+                primary = true,
+                onClick = { onVerifyCloudflare(cfTargetUrl) },
+                modifier = Modifier.focusRequester(retryFocusRequester).testTag("home_verify_cloudflare_button"),
+              )
+            }
             CinemaActionButton(
               text = stringResource(R.string.action_retry),
               icon = Icons.Rounded.Refresh,
-              primary = true,
+              primary = cfTargetUrl.isNullOrBlank(),
               onClick = onRefresh,
-              modifier = Modifier.focusRequester(retryFocusRequester).testTag("home_retry_button"),
+              modifier =
+                Modifier.then(
+                  if (cfTargetUrl.isNullOrBlank()) Modifier.focusRequester(retryFocusRequester) else Modifier
+                ).testTag("home_retry_button"),
             )
             CinemaActionButton(
               text = stringResource(R.string.nav_profiles),

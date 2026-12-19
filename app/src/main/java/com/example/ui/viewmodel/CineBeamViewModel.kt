@@ -15,10 +15,15 @@ import com.example.data.model.MovieItem
 import com.example.data.model.ResolvedStream
 import com.example.data.model.SiteCategory
 import com.example.data.model.VideoServerSource
+import com.example.data.network.AdBlocker
 import com.example.data.network.AppUpdateCheckResult
+import com.example.data.network.CloudflareChallengeException
 import com.example.data.network.SiteScraperService
 import com.example.data.repository.CineBeamRepository
+import java.io.File
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -26,6 +31,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.supervisorScope
 import okhttp3.OkHttpClient
 
 enum class PrimaryTab {
@@ -41,7 +47,10 @@ enum class PrimaryTab {
 sealed interface UiLoadState<out T> {
   data object Loading : UiLoadState<Nothing>
   data class Success<T>(val data: T) : UiLoadState<T>
-  data class Error(val message: String) : UiLoadState<Nothing>
+  data class Error(
+    val message: String,
+    val cloudflareUrl: String? = null,
+  ) : UiLoadState<Nothing>
 }
 
 data class CategoryBrowseState(
@@ -74,10 +83,11 @@ data class PlayerSession(
   val isResolving: Boolean = true,
   val errorMessage: String? = null,
   val forceEmbedMode: Boolean = false,
+  val cloudflareChallengeUrl: String? = null,
 )
 
 class CineBeamViewModel(application: Application) : AndroidViewModel(application) {
-  private val scraperService = SiteScraperService()
+  private val scraperService = SiteScraperService(cacheDir = File(application.cacheDir, "dootv_http_cache"))
   private val database = AppDatabase.getInstance(application)
   private val preferences = AppPreferences(application)
   private val repository =
@@ -156,6 +166,12 @@ class CineBeamViewModel(application: Application) : AndroidViewModel(application
   private val _updateCheckState = MutableStateFlow<AppUpdateCheckResult>(AppUpdateCheckResult.Idle)
   val updateCheckState: StateFlow<AppUpdateCheckResult> = _updateCheckState.asStateFlow()
 
+  private val _startupUpdatePopup = MutableStateFlow<AppUpdateCheckResult.UpdateAvailable?>(null)
+  val startupUpdatePopup: StateFlow<AppUpdateCheckResult.UpdateAvailable?> = _startupUpdatePopup.asStateFlow()
+
+  private val _cloudflareVerifyUrl = MutableStateFlow<String?>(null)
+  val cloudflareVerifyUrl: StateFlow<String?> = _cloudflareVerifyUrl.asStateFlow()
+
   private var homeJob: Job? = null
   private var categoryJob: Job? = null
   private var detailJob: Job? = null
@@ -166,7 +182,32 @@ class CineBeamViewModel(application: Application) : AndroidViewModel(application
     viewModelScope.launch {
       repository.ensureDefaultProfilesSeeded()
     }
-    refreshHomeCatalog()
+    refreshHomeCatalog(forceRefresh = false)
+    // Automatically check for a newer DooTV release on app startup using Secret Environment config
+    checkForUpdate(silent = true)
+  }
+
+  fun openCloudflareVerify(url: String) {
+    if (url.startsWith("https://", ignoreCase = true) || url.startsWith("http://", ignoreCase = true)) {
+      _cloudflareVerifyUrl.value = url
+    }
+  }
+
+  fun dismissCloudflareVerify() {
+    _cloudflareVerifyUrl.value = null
+  }
+
+  fun onCloudflareSiteVerified() {
+    _cloudflareVerifyUrl.value = null
+    repository.clearScraperCaches()
+    val preview = _activeDetailPreview.value
+    if (preview != null && _detailState.value is UiLoadState.Error) {
+      openMovieDetail(preview)
+    } else if (_currentTab.value == PrimaryTab.CATEGORY_VIEW && _categoryState.value.selectedCategory != null) {
+      _categoryState.value.selectedCategory?.let { openCategoryFromSide(it) }
+    } else {
+      refreshHomeCatalog(forceRefresh = true)
+    }
   }
 
   fun selectTab(tab: PrimaryTab) {
@@ -203,19 +244,23 @@ class CineBeamViewModel(application: Application) : AndroidViewModel(application
     }
   }
 
-  fun refreshHomeCatalog(customBaseUrl: String? = null) {
+  fun refreshHomeCatalog(customBaseUrl: String? = null, forceRefresh: Boolean = true) {
     homeJob?.cancel()
     homeJob =
       viewModelScope.launch {
+        if (forceRefresh && customBaseUrl == null) {
+          repository.clearScraperCaches()
+        }
         _homeState.value = UiLoadState.Loading
-        runCatching { repository.fetchHomeCatalog(customBaseUrl) }
+        runCatching { repository.fetchHomeCatalog(customBaseUrl, forceRefresh = forceRefresh) }
           .onSuccess { catalog ->
             _homeState.value = UiLoadState.Success(catalog)
           }
           .onFailure { err ->
             _homeState.value =
               UiLoadState.Error(
-                err.message ?: "ไม่สามารถดึงข้อมูลจากเว็บไซต์ได้ กรุณาลองใหม่อีกครั้ง"
+                message = err.message ?: "ไม่สามารถดึงข้อมูลจากเว็บไซต์ได้ กรุณาลองใหม่อีกครั้ง",
+                cloudflareUrl = (err as? CloudflareChallengeException)?.challengeUrl,
               )
           }
       }
@@ -390,7 +435,10 @@ class CineBeamViewModel(application: Application) : AndroidViewModel(application
           }
           .onFailure { err ->
             _detailState.value =
-              UiLoadState.Error(err.message ?: "ไม่สามารถดึงรายละเอียดเรื่องนี้ได้")
+              UiLoadState.Error(
+                message = err.message ?: "ไม่สามารถดึงรายละเอียดเรื่องนี้ได้",
+                cloudflareUrl = (err as? CloudflareChallengeException)?.challengeUrl,
+              )
           }
       }
   }
@@ -465,7 +513,7 @@ class CineBeamViewModel(application: Application) : AndroidViewModel(application
           if (primaryResolved.isDirectMedia || forceEmbedMode) {
             Pair(source, primaryResolved)
           } else {
-            // Try up to 4 backup servers on the same track/episode via pure OkHttp to play directly in ExoPlayer
+            // Probe up to 3 backup servers concurrently so playback fails over rapidly without waiting sequentially
             val backupCandidates =
               detail.sources
                 .filter {
@@ -473,15 +521,23 @@ class CineBeamViewModel(application: Application) : AndroidViewModel(application
                     it.audioTrack == source.audioTrack &&
                     it.episodeLabel == source.episodeLabel
                 }
-                .take(4)
-            var foundPair: Pair<VideoServerSource, ResolvedStream>? = null
-            for (candidate in backupCandidates) {
-              val candidateResolved = runCatching { repository.resolveStream(candidate) }.getOrNull()
-              if (candidateResolved?.isDirectMedia == true) {
-                foundPair = Pair(candidate, candidateResolved)
-                break
+                .take(3)
+            val foundPair =
+              if (backupCandidates.isEmpty()) {
+                null
+              } else {
+                supervisorScope {
+                  backupCandidates
+                    .map { candidate ->
+                      async {
+                        val res = runCatching { repository.resolveStream(candidate) }.getOrNull()
+                        if (res?.isDirectMedia == true) Pair(candidate, res) else null
+                      }
+                    }
+                    .awaitAll()
+                    .firstOrNull { it != null }
+                }
               }
-            }
             foundPair ?: Pair(source, primaryResolved)
           }
         }
@@ -492,14 +548,17 @@ class CineBeamViewModel(application: Application) : AndroidViewModel(application
                 resolvedStream = resolved,
                 isResolving = false,
                 errorMessage = null,
+                cloudflareChallengeUrl = null,
               )
             }
           }
           .onFailure { err ->
+            val cfUrl = (err as? CloudflareChallengeException)?.challengeUrl
             _playerSession.update { current ->
               current?.copy(
                 isResolving = false,
                 errorMessage = err.message ?: "ไม่สามารถดึงสตรีมวิดีโอได้",
+                cloudflareChallengeUrl = cfUrl,
               )
             }
           }
@@ -508,22 +567,33 @@ class CineBeamViewModel(application: Application) : AndroidViewModel(application
 
   fun onSnifferCapturedStream(streamUrl: String, headers: Map<String, String>) {
     val current = _playerSession.value ?: return
-    if (current.resolvedStream?.isDirectMedia == true) return
     _playerSession.update { session ->
       session?.copy(
         resolvedStream =
           ResolvedStream(
             streamUrl = streamUrl,
             isDirectMedia = true,
-            isHls = streamUrl.contains(".m3u8", ignoreCase = true) || streamUrl.contains("/hls/", ignoreCase = true),
+            isHls = AdBlocker.isHlsUrl(streamUrl),
             headers = headers,
-            sourceLabel = session.currentSource.label,
+            sourceLabel = "${session.currentSource.label} • ดึงตรง",
           ),
         isResolving = false,
         forceEmbedMode = false,
         errorMessage = null,
+        cloudflareChallengeUrl = null,
       )
     }
+  }
+
+  fun retryCurrentPlaybackAfterVerification() {
+    val session = _playerSession.value ?: return
+    repository.clearScraperCaches()
+    startPlayback(
+      detail = session.detail,
+      source = session.currentSource,
+      resumePositionMs = session.resumePositionMs,
+      forceEmbedMode = false,
+    )
   }
 
   fun switchPlayerEmbedMode(enableEmbed: Boolean) {
@@ -593,19 +663,30 @@ class CineBeamViewModel(application: Application) : AndroidViewModel(application
   fun saveSettings(
     preferredAudio: AudioTrack,
     adBlockEnabled: Boolean,
-    updateFeedUrl: String,
     preferredPlayer: com.example.data.local.ExternalPlayerPreference,
   ) {
     viewModelScope.launch {
-      repository.saveSettings(preferredAudio, adBlockEnabled, updateFeedUrl, preferredPlayer)
+      repository.saveSettings(preferredAudio, adBlockEnabled, preferredPlayer)
     }
   }
 
-  fun checkForUpdate(feedUrl: String) {
+  fun checkForUpdate(silent: Boolean = false) {
     viewModelScope.launch {
-      _updateCheckState.value = AppUpdateCheckResult.Checking
-      _updateCheckState.value = repository.checkForAppUpdate(feedUrl)
+      if (!silent) {
+        _updateCheckState.value = AppUpdateCheckResult.Checking
+      }
+      val result = repository.checkForAppUpdate(silentIfUnconfigured = silent)
+      if (!silent || result is AppUpdateCheckResult.UpdateAvailable) {
+        _updateCheckState.value = result
+      }
+      if (result is AppUpdateCheckResult.UpdateAvailable) {
+        _startupUpdatePopup.value = result
+      }
     }
+  }
+
+  fun dismissStartupUpdatePopup() {
+    _startupUpdatePopup.value = null
   }
 
   private fun pickBestSource(

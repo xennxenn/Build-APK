@@ -14,7 +14,8 @@ import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
-import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.grid.itemsIndexed
+import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.Menu
@@ -23,8 +24,15 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextAlign
@@ -40,6 +48,7 @@ import com.example.ui.theme.ProjectorGold
 import com.example.ui.theme.SapphireAccent
 import com.example.ui.theme.TheaterSnow
 import com.example.ui.viewmodel.CategoryBrowseState
+import kotlinx.coroutines.delay
 
 @Composable
 fun CategoriesScreen(
@@ -54,14 +63,38 @@ fun CategoriesScreen(
 ) {
   val horizontalPad = if (isWideLayout) 28.dp else 16.dp
   val filteredItems =
-    if (state.audioFilter == null) {
-      state.items
-    } else {
-      state.items.filter { movie ->
-        val tracks = movie.detectedTracks
-        tracks.isEmpty() || tracks.contains(state.audioFilter)
+    remember(state.items, state.audioFilter) {
+      if (state.audioFilter == null) {
+        state.items
+      } else {
+        state.items.filter { movie ->
+          val tracks = movie.detectedTracks
+          tracks.isEmpty() || tracks.contains(state.audioFilter)
+        }
       }
     }
+
+  val gridState = rememberLazyGridState()
+  val anchorFocusRequester = remember { FocusRequester() }
+  var pendingAnchorIndex by remember(state.selectedCategory?.url, state.audioFilter) {
+    mutableIntStateOf(-1)
+  }
+  var previousItemCount by remember(state.selectedCategory?.url, state.audioFilter) {
+    mutableIntStateOf(0)
+  }
+
+  // After Load More appends new movies, keep user anchored cleanly on the last movie before load
+  // so D-Pad focus NEVER jumps back to the side panel.
+  LaunchedEffect(filteredItems.size, state.isLoadingMore) {
+    if (!state.isLoadingMore && pendingAnchorIndex >= 0 && filteredItems.size > previousItemCount) {
+      val anchorIdx = pendingAnchorIndex.coerceIn(0, filteredItems.lastIndex)
+      gridState.scrollToItem(anchorIdx)
+      delay(45L)
+      runCatching { anchorFocusRequester.requestFocus() }
+      pendingAnchorIndex = -1
+    }
+    previousItemCount = filteredItems.size
+  }
 
   Column(modifier = modifier.fillMaxSize().padding(top = 16.dp)) {
     // Header (Categories are selected exclusively from the Side Panel / Side Drawer)
@@ -177,37 +210,45 @@ fun CategoriesScreen(
 
       else -> {
         LazyVerticalGrid(
+          state = gridState,
           columns = GridCells.Adaptive(minSize = if (isWideLayout) 156.dp else 132.dp),
           contentPadding = PaddingValues(horizontal = horizontalPad, vertical = 12.dp),
           horizontalArrangement = Arrangement.spacedBy(16.dp),
           verticalArrangement = Arrangement.spacedBy(20.dp),
           modifier = Modifier.fillMaxSize().testTag("category_movie_grid"),
         ) {
-          items(filteredItems, key = { it.url }) { movie ->
+          itemsIndexed(filteredItems, key = { _, movie -> movie.url }) { index, movie ->
             CinemaPosterCard(
               movie = movie,
               onClick = { onMovieClick(movie) },
               cardWidth = if (isWideLayout) 156.dp else 132.dp,
+              modifier =
+                if (index == pendingAnchorIndex) Modifier.focusRequester(anchorFocusRequester)
+                else Modifier,
             )
           }
 
           if (state.hasNextPage) {
-            item(span = { GridItemSpan(maxLineSpan) }) {
+            item(key = "category_load_more_footer", span = { GridItemSpan(maxLineSpan) }) {
               Box(
                 modifier = Modifier.fillMaxWidth().padding(vertical = 16.dp),
                 contentAlignment = Alignment.Center,
               ) {
-                if (state.isLoadingMore) {
-                  CircularProgressIndicator(color = CinemaCrimson)
-                } else {
-                  CinemaActionButton(
-                    text = "${stringResource(R.string.action_load_more)} (หน้า ${state.page + 1})",
-                    icon = Icons.Rounded.ExpandMore,
-                    primary = false,
-                    onClick = onLoadMore,
-                    modifier = Modifier.testTag("category_load_more_button"),
-                  )
-                }
+                // Keep Load More button mounted while loading so D-Pad focus never escapes to the side panel
+                CinemaActionButton(
+                  text =
+                    if (state.isLoadingMore) "กำลังโหลดหน้า ${state.page + 1}…"
+                    else "${stringResource(R.string.action_load_more)} (หน้า ${state.page + 1})",
+                  icon = if (state.isLoadingMore) null else Icons.Rounded.ExpandMore,
+                  primary = state.isLoadingMore,
+                  onClick = {
+                    if (!state.isLoadingMore) {
+                      pendingAnchorIndex = (filteredItems.size - 1).coerceAtLeast(0)
+                      onLoadMore()
+                    }
+                  },
+                  modifier = Modifier.testTag("category_load_more_button"),
+                )
               }
             }
           }

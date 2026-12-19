@@ -184,13 +184,17 @@ object AdBlocker {
       lower.contains("index.m3u8") ||
       lower.contains("playlist.m3u8") ||
       (lower.contains("chunklist") && lower.contains(".m3u8")) ||
+      (pathWithoutQuery.endsWith("/manifest") && lower.contains("/stream/")) ||
       (lower.contains(".mp4?") && !lower.contains("preview") && !lower.contains("thumb")) ||
       lower.contains("videoplayback")
   }
 
   fun isHlsUrl(url: String): Boolean {
     val lower = url.lowercase()
-    return lower.contains(".m3u8") || lower.contains("/hls/")
+    val pathWithoutQuery = lower.substringBefore("?").substringBefore("#")
+    return lower.contains(".m3u8") ||
+      lower.contains("/hls/") ||
+      pathWithoutQuery.endsWith("/manifest")
   }
 
   /**

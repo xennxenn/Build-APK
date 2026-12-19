@@ -15,7 +15,8 @@ import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
-import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.grid.itemsIndexed
+import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
@@ -33,9 +34,16 @@ import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
 import android.view.KeyEvent as AndroidKeyEvent
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusDirection
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
@@ -56,6 +64,7 @@ import com.example.ui.theme.ObsidianCard
 import com.example.ui.theme.ObsidianOutline
 import com.example.ui.theme.TheaterSnow
 import com.example.ui.viewmodel.SearchUiState
+import kotlinx.coroutines.delay
 
 private val QUICK_SEARCH_TAGS =
   listOf("พากย์ไทย", "ซับไทย", "ซีรี่ย์เกาหลี", "ซีรี่ย์จีน", "อนิเมะ", "แอคชั่น", "2026", "Netflix")
@@ -221,37 +230,61 @@ fun SearchScreen(
       }
 
       else -> {
+        val gridState = rememberLazyGridState()
+        val anchorFocusRequester = remember { FocusRequester() }
+        var pendingAnchorIndex by remember(state.query) { mutableIntStateOf(-1) }
+        var previousCount by remember(state.query) { mutableIntStateOf(0) }
+
+        LaunchedEffect(state.results.size, state.isSearching) {
+          if (!state.isSearching && pendingAnchorIndex >= 0 && state.results.size > previousCount) {
+            val anchorIdx = pendingAnchorIndex.coerceIn(0, state.results.lastIndex)
+            gridState.scrollToItem(anchorIdx)
+            delay(45L)
+            runCatching { anchorFocusRequester.requestFocus() }
+            pendingAnchorIndex = -1
+          }
+          previousCount = state.results.size
+        }
+
         LazyVerticalGrid(
+          state = gridState,
           columns = GridCells.Adaptive(minSize = if (isWideLayout) 156.dp else 132.dp),
           contentPadding = PaddingValues(horizontal = horizontalPad, vertical = 12.dp),
           horizontalArrangement = Arrangement.spacedBy(16.dp),
           verticalArrangement = Arrangement.spacedBy(20.dp),
           modifier = Modifier.fillMaxSize().testTag("search_results_grid"),
         ) {
-          items(state.results, key = { it.url }) { movie ->
+          itemsIndexed(state.results, key = { _, movie -> movie.url }) { index, movie ->
             CinemaPosterCard(
               movie = movie,
               onClick = { onMovieClick(movie) },
               cardWidth = if (isWideLayout) 156.dp else 132.dp,
+              modifier =
+                if (index == pendingAnchorIndex) Modifier.focusRequester(anchorFocusRequester)
+                else Modifier,
             )
           }
 
           if (state.hasNextPage) {
-            item(span = { GridItemSpan(maxLineSpan) }) {
+            item(key = "search_load_more_footer", span = { GridItemSpan(maxLineSpan) }) {
               Box(
                 modifier = Modifier.fillMaxWidth().padding(vertical = 16.dp),
                 contentAlignment = Alignment.Center,
               ) {
-                if (state.isSearching) {
-                  CircularProgressIndicator(color = CinemaCrimson)
-                } else {
-                  CinemaActionButton(
-                    text = stringResource(R.string.action_load_more),
-                    icon = Icons.Rounded.ExpandMore,
-                    primary = false,
-                    onClick = onLoadMore,
-                  )
-                }
+                CinemaActionButton(
+                  text =
+                    if (state.isSearching) "กำลังโหลดหน้า ${state.page + 1}…"
+                    else "${stringResource(R.string.action_load_more)} (หน้า ${state.page + 1})",
+                  icon = if (state.isSearching) null else Icons.Rounded.ExpandMore,
+                  primary = state.isSearching,
+                  onClick = {
+                    if (!state.isSearching) {
+                      pendingAnchorIndex = (state.results.size - 1).coerceAtLeast(0)
+                      onLoadMore()
+                    }
+                  },
+                  modifier = Modifier.testTag("search_load_more_button"),
+                )
               }
             }
           }

@@ -106,19 +106,7 @@ object ExternalPlayerLauncher {
     val playableUrl = resolveProxiedStreamUrl(okHttpClient, streamUrl, headers, isHls)
     val videoIntent = buildVideoIntent(playableUrl, title, headers)
     val chooser = Intent.createChooser(videoIntent, "เลือกแอปเล่นวิดีโอ (VLC / MX Player / อื่นๆ)")
-    if (startSafely(context, chooser)) return true
-
-    // Fallback: open original validated URL in browser if no dedicated video/* player is installed
-    return openInBrowser(context, streamUrl)
-  }
-
-  fun openInBrowser(context: Context, rawUrl: String): Boolean {
-    if (!SafeUrlValidator.isSafeExternalUrl(rawUrl)) return false
-    if (!rawUrl.startsWith("https://", ignoreCase = true) && !rawUrl.startsWith("http://", ignoreCase = true)) {
-      return false
-    }
-    val intent = Intent(Intent.ACTION_VIEW, Uri.parse(rawUrl))
-    return startSafely(context, intent)
+    return startSafely(context, chooser)
   }
 
   private fun isValidStreamUrl(url: String): Boolean {

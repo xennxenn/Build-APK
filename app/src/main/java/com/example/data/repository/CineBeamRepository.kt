@@ -74,9 +74,13 @@ class CineBeamRepository(
   suspend fun getHistoryItem(movieUrl: String): WatchHistoryEntity? =
     watchHistoryDao.getByUrl(movieUrl)
 
-  suspend fun fetchHomeCatalog(customBaseUrl: String? = null): HomeCatalog {
+  fun clearScraperCaches() {
+    scraperService.clearCaches()
+  }
+
+  suspend fun fetchHomeCatalog(customBaseUrl: String? = null, forceRefresh: Boolean = false): HomeCatalog {
     val baseUrl = customBaseUrl ?: settingsFlow.first().baseUrl
-    return scraperService.fetchHomeCatalog(baseUrl)
+    return scraperService.fetchHomeCatalog(baseUrl, forceRefresh = forceRefresh)
   }
 
   suspend fun fetchCategoryPage(categoryUrl: String, categoryName: String, page: Int): CategoryPageResult =
@@ -193,13 +197,12 @@ class CineBeamRepository(
   suspend fun saveSettings(
     preferredAudio: AudioTrack,
     adBlockEnabled: Boolean,
-    updateFeedUrl: String,
     preferredPlayer: com.example.data.local.ExternalPlayerPreference,
   ) {
-    preferences.saveSettings(preferredAudio, adBlockEnabled, updateFeedUrl, preferredPlayer)
+    preferences.saveSettings(preferredAudio, adBlockEnabled, preferredPlayer)
   }
 
-  suspend fun checkForAppUpdate(feedUrl: String): AppUpdateCheckResult {
-    return updateChecker.checkForUpdate(feedUrl)
+  suspend fun checkForAppUpdate(silentIfUnconfigured: Boolean = false): AppUpdateCheckResult {
+    return updateChecker.checkForUpdate(silentIfUnconfigured = silentIfUnconfigured)
   }
 }
