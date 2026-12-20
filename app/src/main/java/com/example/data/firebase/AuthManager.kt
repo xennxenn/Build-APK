@@ -16,6 +16,7 @@ import com.google.android.libraries.identity.googleid.GetGoogleIdOption
 import com.google.android.libraries.identity.googleid.GetSignInWithGoogleOption
 import com.google.android.libraries.identity.googleid.GoogleIdTokenCredential
 import com.google.firebase.Firebase
+import com.google.firebase.FirebaseApp
 import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.auth.FirebaseUser
 import com.google.firebase.auth.GoogleAuthProvider
@@ -53,23 +54,40 @@ object AdminAccessPolicy {
 }
 
 class AuthManager(private val appContext: Context) {
-  private val firebaseAuth: FirebaseAuth = Firebase.auth
+  private val firebaseAuth: FirebaseAuth? =
+    runCatching {
+      if (FirebaseApp.getApps(appContext).isEmpty()) {
+        FirebaseApp.initializeApp(appContext)
+      }
+      if (FirebaseApp.getApps(appContext).isNotEmpty()) Firebase.auth else null
+    }.onFailure {
+      Log.w(TAG, "FirebaseApp is not configured in this APK build", it)
+    }.getOrNull()
+
+  val isFirebaseConfigured: Boolean
+    get() = firebaseAuth != null && resolveDefaultWebClientId().isNotBlank()
 
   val currentUser: FirebaseUser?
-    get() = firebaseAuth.currentUser
+    get() = firebaseAuth?.currentUser
 
   fun currentAuthState(): AuthState =
-    firebaseAuth.currentUser?.let { AuthState.SignedIn(it) } ?: AuthState.SignedOut
+    firebaseAuth?.currentUser?.let { AuthState.SignedIn(it) } ?: AuthState.SignedOut
 
   fun observeAuthState(): Flow<AuthState> =
     callbackFlow {
+      val auth = firebaseAuth
+      if (auth == null) {
+        trySend(AuthState.SignedOut)
+        awaitClose {}
+        return@callbackFlow
+      }
       val listener =
-        FirebaseAuth.AuthStateListener { auth ->
-          val user = auth.currentUser
+        FirebaseAuth.AuthStateListener { a ->
+          val user = a.currentUser
           trySend(if (user != null) AuthState.SignedIn(user) else AuthState.SignedOut)
         }
-      firebaseAuth.addAuthStateListener(listener)
-      awaitClose { firebaseAuth.removeAuthStateListener(listener) }
+      auth.addAuthStateListener(listener)
+      awaitClose { auth.removeAuthStateListener(listener) }
     }
 
   private fun resolveDefaultWebClientId(): String {
@@ -82,7 +100,8 @@ class AuthManager(private val appContext: Context) {
    * Optional bounded silent auto sign-in helper for returning authorized Google accounts.
    */
   suspend fun trySilentSignIn(activityContext: Context): FirebaseUser? {
-    firebaseAuth.currentUser?.let { return it }
+    val auth = firebaseAuth ?: return null
+    auth.currentUser?.let { return it }
     val activity = activityContext.findActivity() ?: return null
     val webClientId = resolveDefaultWebClientId()
     if (webClientId.isBlank()) return null
@@ -110,7 +129,7 @@ class AuthManager(private val appContext: Context) {
         ) {
           val googleIdTokenCredential = GoogleIdTokenCredential.createFrom(credential.data)
           val firebaseCred = GoogleAuthProvider.getCredential(googleIdTokenCredential.idToken, null)
-          firebaseAuth.signInWithCredential(firebaseCred).await().user
+          auth.signInWithCredential(firebaseCred).await().user
         } else {
           null
         }
@@ -139,12 +158,19 @@ class AuthManager(private val appContext: Context) {
    * Explicit interactive Google Sign-In triggered by tapping the "Sign in with Google" button.
    */
   suspend fun signInWithGoogle(activityContext: Context): SignInOutcome {
+    val auth =
+      firebaseAuth
+        ?: return SignInOutcome.Failure(
+          "APK นี้ยังไม่ได้ฝังไฟล์ตั้งค่า Firebase (google-services.json) กรุณาเพิ่ม Secret ชื่อ GOOGLE_SERVICES_JSON ใน GitHub แล้ว Build ใหม่ หรือกดปุ่มใช้งานในเครื่องด้านล่าง"
+        )
     val activity =
       activityContext.findActivity()
         ?: return SignInOutcome.Failure("ไม่พบหน้าต่างสำหรับเข้าสู่ระบบ กรุณาลองใหม่อีกครั้ง")
     val webClientId = resolveDefaultWebClientId()
     if (webClientId.isBlank()) {
-      return SignInOutcome.Failure("ยังไม่ได้ตั้งค่า Google Web Client ID")
+      return SignInOutcome.Failure(
+        "ยังไม่ได้ตั้งค่า Google Web Client ID ในไฟล์ google-services.json กรุณาตรวจสอบค่า GOOGLE_SERVICES_JSON บน GitHub"
+      )
     }
 
     return try {
@@ -170,7 +196,7 @@ class AuthManager(private val appContext: Context) {
         val firebaseCred = GoogleAuthProvider.getCredential(googleIdTokenCredential.idToken, null)
         val user =
           withTimeout(FIREBASE_AUTH_TIMEOUT_MS) {
-            firebaseAuth.signInWithCredential(firebaseCred).await().user
+            auth.signInWithCredential(firebaseCred).await().user
           }
         if (user != null) {
           SignInOutcome.Success(user)
@@ -209,7 +235,7 @@ class AuthManager(private val appContext: Context) {
 
   suspend fun signOut() {
     withContext(NonCancellable) {
-      firebaseAuth.signOut()
+      runCatching { firebaseAuth?.signOut() }
       runCatching {
         withTimeoutOrNull(3_000L) {
           CredentialManager.create(appContext).clearCredentialState(ClearCredentialStateRequest())

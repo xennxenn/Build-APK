@@ -169,6 +169,7 @@ private fun DooTVAuthRoot() {
   val context = LocalContext.current
   val appContext = context.applicationContext
   val authManager = remember(appContext) { AuthManager(appContext) }
+  val isFirebaseConfigured = remember(authManager) { authManager.isFirebaseConfigured }
   val initialAuthState = remember(authManager) { authManager.currentAuthState() }
   val authState by authManager.observeAuthState().collectAsStateWithLifecycle(initialValue = initialAuthState)
   val scope = rememberCoroutineScope()
@@ -176,6 +177,7 @@ private fun DooTVAuthRoot() {
   var isSigningIn by remember { mutableStateOf(false) }
   var authError by remember { mutableStateOf<String?>(null) }
   var signInJob by remember { mutableStateOf<Job?>(null) }
+  var localOnlyFallbackAccepted by remember { mutableStateOf(false) }
 
   LaunchedEffect(authState) {
     if (authState is AuthState.SignedIn) {
@@ -183,6 +185,22 @@ private fun DooTVAuthRoot() {
       isSigningIn = false
       authError = null
     }
+  }
+
+  if (!isFirebaseConfigured && localOnlyFallbackAccepted) {
+    key("local_only_session") {
+      val vm: CineBeamViewModel =
+        viewModel(
+          key = "local_only_session",
+          factory = CineBeamViewModel.Factory(appContext as Application, null),
+        )
+      DooTVApp(
+        viewModel = vm,
+        currentUser = null,
+        onSignOut = { localOnlyFallbackAccepted = false },
+      )
+    }
+    return
   }
 
   when (val state = authState) {
@@ -209,6 +227,7 @@ private fun DooTVAuthRoot() {
       AuthScreen(
         isSigningIn = isSigningIn,
         errorMessage = authError,
+        isFirebaseConfigured = isFirebaseConfigured,
         onSignInClick = {
           if (isSigningIn) return@AuthScreen
           signInJob?.cancel()
@@ -240,6 +259,12 @@ private fun DooTVAuthRoot() {
           isSigningIn = false
           authError = null
         },
+        onContinueLocalOnly =
+          if (!isFirebaseConfigured) {
+            { localOnlyFallbackAccepted = true }
+          } else {
+            null
+          },
       )
     }
 
@@ -393,7 +418,7 @@ private val COMPACT_BOTTOM_DESTINATIONS =
 @Composable
 fun DooTVApp(
   viewModel: CineBeamViewModel,
-  currentUser: FirebaseUser,
+  currentUser: FirebaseUser?,
   onSignOut: () -> Unit,
 ) {
   val currentTab by viewModel.currentTab.collectAsStateWithLifecycle()
@@ -788,7 +813,7 @@ private fun CompactTopBar(
 @Composable
 private fun DooTVSidePanel(
   currentTab: PrimaryTab,
-  currentUser: FirebaseUser,
+  currentUser: FirebaseUser?,
   isAdminUser: Boolean,
   activeProfile: SiteProfileEntity?,
   categories: List<SiteCategory>,
@@ -820,7 +845,7 @@ private fun DooTVSidePanel(
         horizontalArrangement = Arrangement.spacedBy(10.dp),
         modifier = Modifier.padding(horizontal = 6.dp, vertical = 4.dp),
       ) {
-        if (currentUser.photoUrl != null) {
+        if (currentUser?.photoUrl != null) {
           AsyncImage(
             model = currentUser.photoUrl.toString(),
             contentDescription = currentUser.displayName ?: currentUser.email,
@@ -836,7 +861,7 @@ private fun DooTVSidePanel(
         }
         Column(modifier = Modifier.weight(1f)) {
           Text(
-            text = currentUser.displayName?.takeIf { it.isNotBlank() } ?: stringResource(R.string.app_name),
+            text = currentUser?.displayName?.takeIf { it.isNotBlank() } ?: stringResource(R.string.app_name),
             style = MaterialTheme.typography.titleMedium,
             color = TheaterSnow,
             fontWeight = FontWeight.Bold,
@@ -844,7 +869,7 @@ private fun DooTVSidePanel(
             overflow = TextOverflow.Ellipsis,
           )
           Text(
-            text = currentUser.email.orEmpty(),
+            text = currentUser?.email?.takeIf { it.isNotBlank() } ?: "โหมดในเครื่อง",
             style = MaterialTheme.typography.labelSmall,
             color = if (isAdminUser) ProjectorGold else TheaterSilver,
             maxLines = 1,
@@ -1086,7 +1111,7 @@ private fun PrimaryTabContent(
   favorites: List<com.example.data.local.WatchHistoryEntity>,
   updateCheckState: AppUpdateCheckResult,
   adminState: AdminDashboardState,
-  currentUser: FirebaseUser,
+  currentUser: FirebaseUser?,
   viewModel: CineBeamViewModel,
   onSignOut: () -> Unit,
   onOpenSideDrawer: (() -> Unit)?,
@@ -1189,9 +1214,9 @@ private fun PrimaryTabContent(
         activeProfile = activeProfile,
         updateCheckState = updateCheckState,
         isWideLayout = isWideLayout,
-        currentUserName = currentUser.displayName.orEmpty(),
-        currentUserEmail = currentUser.email.orEmpty(),
-        currentUserPhotoUrl = currentUser.photoUrl?.toString().orEmpty(),
+        currentUserName = currentUser?.displayName.orEmpty().ifBlank { "โหมดใช้งานในเครื่อง" },
+        currentUserEmail = currentUser?.email.orEmpty().ifBlank { "ยังไม่ได้เชื่อมต่อไฟล์ตั้งค่า Firebase" },
+        currentUserPhotoUrl = currentUser?.photoUrl?.toString().orEmpty(),
         isAdminUser = viewModel.isAdminUser,
         onSaveSettings = { audio, adBlock, preferredPlayer ->
           viewModel.saveSettings(audio, adBlock, preferredPlayer)

@@ -27,6 +27,7 @@ import androidx.compose.material.icons.rounded.CloudDone
 import androidx.compose.material.icons.rounded.Devices
 import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.LiveTv
+import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -64,8 +65,10 @@ import com.example.ui.theme.TheaterSnow
 fun AuthScreen(
   isSigningIn: Boolean,
   errorMessage: String?,
+  isFirebaseConfigured: Boolean = true,
   onSignInClick: () -> Unit,
   onCancelSignIn: () -> Unit = {},
+  onContinueLocalOnly: (() -> Unit)? = null,
   modifier: Modifier = Modifier,
 ) {
   val signInFocusRequester = remember { FocusRequester() }
@@ -148,6 +151,24 @@ fun AuthScreen(
           )
         }
 
+        if (!isFirebaseConfigured) {
+          Surface(
+            shape = RoundedCornerShape(12.dp),
+            color = ProjectorGold.copy(alpha = 0.14f),
+            border = BorderStroke(1.dp, ProjectorGold.copy(alpha = 0.45f)),
+            modifier = Modifier.fillMaxWidth(),
+          ) {
+            Text(
+              text =
+                "APK นี้ยังไม่ได้ฝังไฟล์ตั้งค่า Firebase (google-services.json) จึงยังเชื่อมต่อบัญชี Gmail ไม่ได้ — หากต้องการใช้ระบบล็อกอิน Gmail ให้เพิ่ม Secret ชื่อ GOOGLE_SERVICES_JSON ใน GitHub แล้ว Build ใหม่ หรือกดเข้าใช้งานในเครื่องด้านล่างได้ทันที",
+              style = MaterialTheme.typography.bodySmall,
+              color = TheaterSnow,
+              textAlign = TextAlign.Center,
+              modifier = Modifier.padding(12.dp),
+            )
+          }
+        }
+
         if (!errorMessage.isNullOrBlank()) {
           Surface(
             shape = RoundedCornerShape(12.dp),
@@ -167,7 +188,18 @@ fun AuthScreen(
 
         Spacer(modifier = Modifier.height(4.dp))
 
-        if (isSigningIn) {
+        if (!isFirebaseConfigured && onContinueLocalOnly != null) {
+          CinemaActionButton(
+            text = "เข้าใช้งานในเครื่องทันที (ไม่ใช้คลาวด์)",
+            icon = Icons.Rounded.PlayArrow,
+            primary = true,
+            onClick = onContinueLocalOnly,
+            modifier =
+              Modifier.fillMaxWidth()
+                .focusRequester(signInFocusRequester)
+                .testTag("local_only_continue_button"),
+          )
+        } else if (isSigningIn) {
           Column(
             modifier = Modifier.fillMaxWidth(),
             horizontalAlignment = Alignment.CenterHorizontally,

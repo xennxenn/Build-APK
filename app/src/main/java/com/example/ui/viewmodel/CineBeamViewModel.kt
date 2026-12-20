@@ -103,12 +103,12 @@ data class PlayerSession(
 
 class CineBeamViewModel(
   application: Application,
-  val currentUser: FirebaseUser,
+  val currentUser: FirebaseUser?,
 ) : AndroidViewModel(application) {
 
   class Factory(
     private val application: Application,
-    private val user: FirebaseUser,
+    private val user: FirebaseUser?,
   ) : ViewModelProvider.Factory {
     @Suppress("UNCHECKED_CAST")
     override fun <T : ViewModel> create(modelClass: Class<T>): T {
@@ -116,7 +116,7 @@ class CineBeamViewModel(
     }
   }
 
-  private val uid: String = currentUser.uid
+  private val uid: String = currentUser?.uid.orEmpty()
   val isAdminUser: Boolean = AdminAccessPolicy.isVerifiedAdmin(currentUser)
 
   private val scraperService = SiteScraperService(cacheDir = File(application.cacheDir, "dootv_http_cache"))
@@ -230,13 +230,16 @@ class CineBeamViewModel(
       val localSettings = repository.settingsFlow.first()
 
       // Register / restore this user's cloud profile and remember their last website profile across devices!
-      val cloudResult =
-        cloudUserRepository.upsertUserOnSignIn(
-          user = currentUser,
-          fallbackProfileId = localSettings.activeProfileId,
-          fallbackBaseUrl = localSettings.baseUrl,
-        )
-      val restoredProfile = cloudResult.getOrNull()
+      val restoredProfile =
+        if (currentUser != null && uid.isNotBlank()) {
+          cloudUserRepository.upsertUserOnSignIn(
+            user = currentUser,
+            fallbackProfileId = localSettings.activeProfileId,
+            fallbackBaseUrl = localSettings.baseUrl,
+          ).getOrNull()
+        } else {
+          null
+        }
       val initialBaseUrl =
         if (restoredProfile != null && restoredProfile.activeBaseUrl.startsWith("http", ignoreCase = true)) {
           repository.selectSiteProfileRaw(restoredProfile.activeProfileId, restoredProfile.activeBaseUrl)
@@ -248,16 +251,18 @@ class CineBeamViewModel(
     }
 
     // Real-time cloud watch history & favorites sync for this Gmail account across all devices
-    viewModelScope.launch {
-      cloudUserRepository.observeWatchHistory(uid).collect { cloudItems ->
-        repository.replaceWatchHistoryFromCloud(cloudItems.map { it.toLocalEntity() })
+    if (currentUser != null && uid.isNotBlank()) {
+      viewModelScope.launch {
+        cloudUserRepository.observeWatchHistory(uid).collect { cloudItems ->
+          repository.replaceWatchHistoryFromCloud(cloudItems.map { it.toLocalEntity() })
+        }
       }
-    }
 
-    // Real-time cloud custom website profiles sync
-    viewModelScope.launch {
-      cloudUserRepository.observeCustomProfiles(uid).collect { cloudProfiles ->
-        repository.replaceCustomProfilesFromCloud(cloudProfiles.map { it.toSiteProfileEntity() })
+      // Real-time cloud custom website profiles sync
+      viewModelScope.launch {
+        cloudUserRepository.observeCustomProfiles(uid).collect { cloudProfiles ->
+          repository.replaceCustomProfilesFromCloud(cloudProfiles.map { it.toSiteProfileEntity() })
+        }
       }
     }
 
@@ -327,7 +332,9 @@ class CineBeamViewModel(
       autoUnlockedUrls.clear()
       repository.selectSiteProfile(profile)
       // Persist this user's last selected website profile in Firestore across devices & restarts
-      cloudUserRepository.saveActiveSiteProfile(uid, profile.id, profile.baseUrl)
+      if (uid.isNotBlank()) {
+        cloudUserRepository.saveActiveSiteProfile(uid, profile.id, profile.baseUrl)
+      }
       _categoryState.value = CategoryBrowseState()
       _searchState.value = SearchUiState()
       _currentTab.value = PrimaryTab.HOME
@@ -339,7 +346,9 @@ class CineBeamViewModel(
     viewModelScope.launch {
       val created = repository.addCustomSiteProfile(name, rawUrl, badgeLabel)
       if (created != null) {
-        cloudUserRepository.upsertCustomProfile(uid, created)
+        if (uid.isNotBlank()) {
+          cloudUserRepository.upsertCustomProfile(uid, created)
+        }
         selectSiteProfile(created)
       }
     }
@@ -349,7 +358,9 @@ class CineBeamViewModel(
     viewModelScope.launch {
       val wasActive = settings.value.activeProfileId == profile.id
       repository.deleteCustomSiteProfile(profile.id)
-      cloudUserRepository.deleteCustomProfile(uid, profile.id)
+      if (uid.isNotBlank()) {
+        cloudUserRepository.deleteCustomProfile(uid, profile.id)
+      }
       if (wasActive) {
         val fallback = SiteProfileEntity.DEFAULT_PROFILES.first()
         selectSiteProfile(fallback)
@@ -465,12 +476,14 @@ class CineBeamViewModel(
               positionMs = 0L,
               durationMs = 0L,
             )
-          cloudUserRepository.upsertWatchHistory(
-            uid = uid,
-            entity = saved,
-            siteName = "ทีวีดิจิตอลไทย",
-            liveTv = true,
-          )
+          if (uid.isNotBlank()) {
+            cloudUserRepository.upsertWatchHistory(
+              uid = uid,
+              entity = saved,
+              siteName = "ทีวีดิจิตอลไทย",
+              liveTv = true,
+            )
+          }
         } else {
           val online = NetworkStatusHelper.isNetworkAvailable(getApplication())
           val msg =
@@ -805,39 +818,45 @@ class CineBeamViewModel(
   fun toggleFavorite(detail: MovieDetail) {
     viewModelScope.launch {
       val saved = repository.toggleFavorite(detail)
-      cloudUserRepository.upsertWatchHistory(
-        uid = uid,
-        entity = saved,
-        siteName = activeSiteDisplayName(),
-        liveTv = detail.url.startsWith("livetv://"),
-      )
+      if (uid.isNotBlank()) {
+        cloudUserRepository.upsertWatchHistory(
+          uid = uid,
+          entity = saved,
+          siteName = activeSiteDisplayName(),
+          liveTv = detail.url.startsWith("livetv://"),
+        )
+      }
     }
   }
 
   fun toggleFavoriteMovieItem(movie: MovieItem) {
     viewModelScope.launch {
       val saved = repository.toggleFavoriteFromMovieItem(movie)
-      cloudUserRepository.upsertWatchHistory(
-        uid = uid,
-        entity = saved,
-        siteName = activeSiteDisplayName(),
-        liveTv = movie.url.startsWith("livetv://"),
-      )
+      if (uid.isNotBlank()) {
+        cloudUserRepository.upsertWatchHistory(
+          uid = uid,
+          entity = saved,
+          siteName = activeSiteDisplayName(),
+          liveTv = movie.url.startsWith("livetv://"),
+        )
+      }
     }
   }
 
   fun removeFavorite(movieUrl: String) {
     viewModelScope.launch {
       val updated = repository.removeFavorite(movieUrl)
-      if (updated == null) {
-        cloudUserRepository.deleteWatchHistoryItem(uid, movieUrl)
-      } else {
-        cloudUserRepository.upsertWatchHistory(
-          uid = uid,
-          entity = updated,
-          siteName = activeSiteDisplayName(),
-          liveTv = movieUrl.startsWith("livetv://"),
-        )
+      if (uid.isNotBlank()) {
+        if (updated == null) {
+          cloudUserRepository.deleteWatchHistoryItem(uid, movieUrl)
+        } else {
+          cloudUserRepository.upsertWatchHistory(
+            uid = uid,
+            entity = updated,
+            siteName = activeSiteDisplayName(),
+            liveTv = movieUrl.startsWith("livetv://"),
+          )
+        }
       }
     }
   }
@@ -938,12 +957,14 @@ class CineBeamViewModel(
           positionMs = resumePositionMs,
           durationMs = _activeHistoryForDetail.value?.durationMs ?: 0L,
         )
-      cloudUserRepository.upsertWatchHistory(
-        uid = uid,
-        entity = saved,
-        siteName = activeSiteDisplayName(),
-        liveTv = false,
-      )
+      if (uid.isNotBlank()) {
+        cloudUserRepository.upsertWatchHistory(
+          uid = uid,
+          entity = saved,
+          siteName = activeSiteDisplayName(),
+          liveTv = false,
+        )
+      }
     }
 
     streamJob =
@@ -1084,12 +1105,14 @@ class CineBeamViewModel(
           positionMs = positionMs,
           durationMs = durationMs,
         )
-      cloudUserRepository.upsertWatchHistory(
-        uid = uid,
-        entity = saved,
-        siteName = if (session.isLiveTv) "ทีวีดิจิตอลไทย" else activeSiteDisplayName(),
-        liveTv = session.isLiveTv,
-      )
+      if (uid.isNotBlank()) {
+        cloudUserRepository.upsertWatchHistory(
+          uid = uid,
+          entity = saved,
+          siteName = if (session.isLiveTv) "ทีวีดิจิตอลไทย" else activeSiteDisplayName(),
+          liveTv = session.isLiveTv,
+        )
+      }
     }
   }
 
@@ -1104,14 +1127,18 @@ class CineBeamViewModel(
   fun removeHistoryItem(movieUrl: String) {
     viewModelScope.launch {
       repository.removeHistoryItem(movieUrl)
-      cloudUserRepository.deleteWatchHistoryItem(uid, movieUrl)
+      if (uid.isNotBlank()) {
+        cloudUserRepository.deleteWatchHistoryItem(uid, movieUrl)
+      }
     }
   }
 
   fun clearAllHistory() {
     viewModelScope.launch {
       repository.clearAllHistory()
-      cloudUserRepository.clearWatchHistory(uid)
+      if (uid.isNotBlank()) {
+        cloudUserRepository.clearWatchHistory(uid)
+      }
     }
   }
 
@@ -1122,7 +1149,9 @@ class CineBeamViewModel(
   ) {
     viewModelScope.launch {
       repository.saveSettings(preferredAudio, adBlockEnabled, preferredPlayer)
-      cloudUserRepository.saveUserPreferences(uid, preferredAudio.name, adBlockEnabled)
+      if (uid.isNotBlank()) {
+        cloudUserRepository.saveUserPreferences(uid, preferredAudio.name, adBlockEnabled)
+      }
     }
   }
 

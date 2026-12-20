@@ -6,6 +6,7 @@ import androidx.annotation.Keep
 import com.example.R
 import com.example.data.local.SiteProfileEntity
 import com.example.data.local.WatchHistoryEntity
+import com.google.firebase.FirebaseApp
 import com.google.firebase.Timestamp
 import com.google.firebase.auth.FirebaseUser
 import com.google.firebase.firestore.DocumentId
@@ -104,12 +105,23 @@ data class CloudCustomProfile(
 }
 
 class CloudUserRepository(appContext: Context) {
-  private val db: FirebaseFirestore = run {
-    val dbIdRes =
-      appContext.resources.getIdentifier("firestore_database_id", "string", appContext.packageName)
-    val dbId = if (dbIdRes != 0) appContext.getString(dbIdRes).trim() else ""
-    if (dbId.isNotEmpty()) FirebaseFirestore.getInstance(dbId) else FirebaseFirestore.getInstance()
-  }
+  private val db: FirebaseFirestore? =
+    runCatching {
+      if (FirebaseApp.getApps(appContext).isEmpty()) {
+        FirebaseApp.initializeApp(appContext)
+      }
+      if (FirebaseApp.getApps(appContext).isEmpty()) {
+        null
+      } else {
+        val dbIdRes =
+          appContext.resources.getIdentifier("firestore_database_id", "string", appContext.packageName)
+        val dbId = if (dbIdRes != 0) appContext.getString(dbIdRes).trim() else ""
+        if (dbId.isNotEmpty()) FirebaseFirestore.getInstance(dbId) else FirebaseFirestore.getInstance()
+      }
+    }.getOrNull()
+
+  val isAvailable: Boolean
+    get() = db != null
 
   private fun deviceModelName(): String {
     val manufacturer = Build.MANUFACTURER.orEmpty().trim()
@@ -124,11 +136,14 @@ class CloudUserRepository(appContext: Context) {
     return combined.take(120).ifBlank { "Android Device" }
   }
 
-  private fun userDocRef(uid: String) = db.collection("users").document(uid)
+  private fun userDocRef(firestore: FirebaseFirestore, uid: String) =
+    firestore.collection("users").document(uid)
 
-  private fun historyCollection(uid: String) = userDocRef(uid).collection("watchHistory")
+  private fun historyCollection(firestore: FirebaseFirestore, uid: String) =
+    userDocRef(firestore, uid).collection("watchHistory")
 
-  private fun customProfilesCollection(uid: String) = userDocRef(uid).collection("customProfiles")
+  private fun customProfilesCollection(firestore: FirebaseFirestore, uid: String) =
+    userDocRef(firestore, uid).collection("customProfiles")
 
   fun historyDocIdForUrl(movieUrl: String): String {
     val bytes = MessageDigest.getInstance("SHA-256").digest(movieUrl.toByteArray(Charsets.UTF_8))
@@ -144,10 +159,11 @@ class CloudUserRepository(appContext: Context) {
     fallbackProfileId: String,
     fallbackBaseUrl: String,
   ): Result<CloudUserProfile> {
+    val firestore = db ?: return Result.failure(IllegalStateException("Firebase not configured"))
     val uid = user.uid
     val path = "users/$uid"
     return try {
-      val docRef = userDocRef(uid)
+      val docRef = userDocRef(firestore, uid)
       val existingSnap = docRef.get().await()
       val email = user.email?.trim().orEmpty().ifBlank { "${uid}@users.local" }
       val displayName =
@@ -220,9 +236,10 @@ class CloudUserRepository(appContext: Context) {
   }
 
   suspend fun saveActiveSiteProfile(uid: String, profileId: String, baseUrl: String): Result<Unit> {
+    val firestore = db ?: return Result.success(Unit)
     val path = "users/$uid"
     return try {
-      userDocRef(uid)
+      userDocRef(firestore, uid)
         .update(
           mapOf(
             "activeProfileId" to profileId.take(120),
@@ -247,9 +264,10 @@ class CloudUserRepository(appContext: Context) {
     preferredAudioTrack: String,
     adBlockEnabled: Boolean,
   ): Result<Unit> {
+    val firestore = db ?: return Result.success(Unit)
     val path = "users/$uid"
     return try {
-      userDocRef(uid)
+      userDocRef(firestore, uid)
         .update(
           mapOf(
             "preferredAudioTrack" to preferredAudioTrack.take(32),
@@ -269,9 +287,14 @@ class CloudUserRepository(appContext: Context) {
 
   fun observeUserProfile(uid: String): Flow<CloudUserProfile?> =
     callbackFlow {
+      val firestore = db
+      if (firestore == null) {
+        awaitClose {}
+        return@callbackFlow
+      }
       val path = "users/$uid"
       val listener =
-        userDocRef(uid).addSnapshotListener { snap, error ->
+        userDocRef(firestore, uid).addSnapshotListener { snap, error ->
           if (error != null) {
             FirestoreErrorHandler.logAndFormat(error, FirestoreOperationType.GET, path)
             return@addSnapshotListener
@@ -285,9 +308,14 @@ class CloudUserRepository(appContext: Context) {
 
   fun observeWatchHistory(uid: String): Flow<List<CloudWatchHistoryItem>> =
     callbackFlow {
+      val firestore = db
+      if (firestore == null) {
+        awaitClose {}
+        return@callbackFlow
+      }
       val path = "users/$uid/watchHistory"
       val listener =
-        historyCollection(uid)
+        historyCollection(firestore, uid)
           .orderBy("watchedAt", Query.Direction.DESCENDING)
           .limit(100)
           .addSnapshotListener { snaps, error ->
@@ -313,10 +341,11 @@ class CloudUserRepository(appContext: Context) {
     siteName: String,
     liveTv: Boolean = false,
   ): Result<Unit> {
+    val firestore = db ?: return Result.success(Unit)
     val docId = historyDocIdForUrl(entity.movieUrl)
     val path = "users/$uid/watchHistory/$docId"
     return try {
-      val ref = historyCollection(uid).document(docId)
+      val ref = historyCollection(firestore, uid).document(docId)
       val exists = ref.get().await().exists()
       val safeThumbnail = entity.thumbnailUrl.takeIf { it.startsWith("http", ignoreCase = true) }.orEmpty().take(1000)
       val safeBackdrop = entity.backdropUrl.takeIf { it.startsWith("http", ignoreCase = true) }.orEmpty().take(1000)
@@ -383,10 +412,11 @@ class CloudUserRepository(appContext: Context) {
   }
 
   suspend fun deleteWatchHistoryItem(uid: String, movieUrl: String): Result<Unit> {
+    val firestore = db ?: return Result.success(Unit)
     val docId = historyDocIdForUrl(movieUrl)
     val path = "users/$uid/watchHistory/$docId"
     return try {
-      historyCollection(uid).document(docId).delete().await()
+      historyCollection(firestore, uid).document(docId).delete().await()
       Result.success(Unit)
     } catch (e: CancellationException) {
       throw e
@@ -397,9 +427,10 @@ class CloudUserRepository(appContext: Context) {
   }
 
   suspend fun clearWatchHistory(uid: String): Result<Unit> {
+    val firestore = db ?: return Result.success(Unit)
     val path = "users/$uid/watchHistory"
     return try {
-      val docs = historyCollection(uid).get().await().documents
+      val docs = historyCollection(firestore, uid).get().await().documents
       docs.forEach { doc ->
         val isFav = doc.getBoolean("favorite") == true
         if (isFav) {
@@ -426,9 +457,14 @@ class CloudUserRepository(appContext: Context) {
 
   fun observeCustomProfiles(uid: String): Flow<List<CloudCustomProfile>> =
     callbackFlow {
+      val firestore = db
+      if (firestore == null) {
+        awaitClose {}
+        return@callbackFlow
+      }
       val path = "users/$uid/customProfiles"
       val listener =
-        customProfilesCollection(uid)
+        customProfilesCollection(firestore, uid)
           .orderBy("sortOrder", Query.Direction.ASCENDING)
           .addSnapshotListener { snaps, error ->
             if (error != null) {
@@ -448,10 +484,11 @@ class CloudUserRepository(appContext: Context) {
     }
 
   suspend fun upsertCustomProfile(uid: String, profile: SiteProfileEntity): Result<Unit> {
+    val firestore = db ?: return Result.success(Unit)
     val safeId = profile.id.replace(Regex("[^a-zA-Z0-9_-]"), "_").take(120)
     val path = "users/$uid/customProfiles/$safeId"
     return try {
-      val ref = customProfilesCollection(uid).document(safeId)
+      val ref = customProfilesCollection(firestore, uid).document(safeId)
       val exists = ref.get().await().exists()
       if (exists) {
         ref
@@ -490,10 +527,11 @@ class CloudUserRepository(appContext: Context) {
   }
 
   suspend fun deleteCustomProfile(uid: String, profileId: String): Result<Unit> {
+    val firestore = db ?: return Result.success(Unit)
     val safeId = profileId.replace(Regex("[^a-zA-Z0-9_-]"), "_").take(120)
     val path = "users/$uid/customProfiles/$safeId"
     return try {
-      customProfilesCollection(uid).document(safeId).delete().await()
+      customProfilesCollection(firestore, uid).document(safeId).delete().await()
       Result.success(Unit)
     } catch (e: CancellationException) {
       throw e
@@ -509,9 +547,15 @@ class CloudUserRepository(appContext: Context) {
 
   fun observeAllUsersForAdmin(): Flow<Result<List<CloudUserProfile>>> =
     callbackFlow {
+      val firestore = db
+      if (firestore == null) {
+        trySend(Result.failure(IllegalStateException("Firebase not configured")))
+        awaitClose {}
+        return@callbackFlow
+      }
       val path = "users"
       val listener =
-        db.collection("users")
+        firestore.collection("users")
           .orderBy("lastLoginAt", Query.Direction.DESCENDING)
           .limit(200)
           .addSnapshotListener { snaps, error ->
@@ -533,10 +577,11 @@ class CloudUserRepository(appContext: Context) {
     }
 
   suspend fun fetchUserWatchHistoryForAdmin(targetUserId: String): Result<List<CloudWatchHistoryItem>> {
+    val firestore = db ?: return Result.failure(IllegalStateException("Firebase not configured"))
     val path = "users/$targetUserId/watchHistory"
     return try {
       val snaps =
-        historyCollection(targetUserId)
+        historyCollection(firestore, targetUserId)
           .orderBy("watchedAt", Query.Direction.DESCENDING)
           .limit(100)
           .get()
