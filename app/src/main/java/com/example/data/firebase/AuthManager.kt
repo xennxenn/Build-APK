@@ -72,13 +72,19 @@ class AuthManager(private val appContext: Context) {
       awaitClose { firebaseAuth.removeAuthStateListener(listener) }
     }
 
+  private fun resolveDefaultWebClientId(): String {
+    val resId =
+      appContext.resources.getIdentifier("default_web_client_id", "string", appContext.packageName)
+    return if (resId != 0) appContext.getString(resId) else ""
+  }
+
   /**
    * Optional bounded silent auto sign-in helper for returning authorized Google accounts.
    */
   suspend fun trySilentSignIn(activityContext: Context): FirebaseUser? {
     firebaseAuth.currentUser?.let { return it }
     val activity = activityContext.findActivity() ?: return null
-    val webClientId = appContext.getString(R.string.default_web_client_id)
+    val webClientId = resolveDefaultWebClientId()
     if (webClientId.isBlank()) return null
 
     return withTimeoutOrNull(4_000L) {
@@ -136,7 +142,7 @@ class AuthManager(private val appContext: Context) {
     val activity =
       activityContext.findActivity()
         ?: return SignInOutcome.Failure("ไม่พบหน้าต่างสำหรับเข้าสู่ระบบ กรุณาลองใหม่อีกครั้ง")
-    val webClientId = appContext.getString(R.string.default_web_client_id)
+    val webClientId = resolveDefaultWebClientId()
     if (webClientId.isBlank()) {
       return SignInOutcome.Failure("ยังไม่ได้ตั้งค่า Google Web Client ID")
     }

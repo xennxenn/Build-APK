@@ -104,8 +104,12 @@ data class CloudCustomProfile(
 }
 
 class CloudUserRepository(appContext: Context) {
-  private val db: FirebaseFirestore =
-    FirebaseFirestore.getInstance(appContext.getString(R.string.firestore_database_id))
+  private val db: FirebaseFirestore = run {
+    val dbIdRes =
+      appContext.resources.getIdentifier("firestore_database_id", "string", appContext.packageName)
+    val dbId = if (dbIdRes != 0) appContext.getString(dbIdRes).trim() else ""
+    if (dbId.isNotEmpty()) FirebaseFirestore.getInstance(dbId) else FirebaseFirestore.getInstance()
+  }
 
   private fun deviceModelName(): String {
     val manufacturer = Build.MANUFACTURER.orEmpty().trim()

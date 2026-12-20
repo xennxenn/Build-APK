@@ -30,13 +30,23 @@ jobs:
           java-version: '21'
           distribution: 'temurin'
 
-      - name: Accept Android SDK licenses
+      - name: Install Android SDK 37 & accept licenses
         run: |
           SDK_DIR="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
           if [ -n "$SDK_DIR" ]; then
-            SDKMANAGER="$SDK_DIR/cmdline-tools/latest/bin/sdkmanager"
-            if [ -x "$SDKMANAGER" ]; then
+            SDKMANAGER=""
+            for candidate in \
+              "$SDK_DIR/cmdline-tools/latest/bin/sdkmanager" \
+              "$SDK_DIR/cmdline-tools/bin/sdkmanager" \
+              "$SDK_DIR/tools/bin/sdkmanager"; do
+              if [ -x "$candidate" ]; then
+                SDKMANAGER="$candidate"
+                break
+              fi
+            done
+            if [ -n "$SDKMANAGER" ]; then
               yes | "$SDKMANAGER" --licenses >/dev/null 2>&1 || true
+              "$SDKMANAGER" --install "platforms;android-37" "build-tools;36.0.0" || true
             fi
           fi
 
@@ -45,7 +55,7 @@ jobs:
         with:
           gradle-version: '9.3.1'
 
-      - name: Determine app version and update feed URL
+      - name: Determine app version, update feed URL & optional Firebase config
         id: meta
         env:
           INPUT_VERSION: ${{ github.event.inputs.version_name }}
@@ -54,6 +64,7 @@ jobs:
           RUN_NUMBER: ${{ github.run_number }}
           REPO: ${{ github.repository }}
           CUSTOM_FEED_URL: ${{ secrets.DOOTV_UPDATE_FEED_URL }}
+          GOOGLE_SERVICES_JSON: ${{ secrets.GOOGLE_SERVICES_JSON }}
         run: |
           if [ -n "$INPUT_VERSION" ]; then
             CLEAN_VER="${INPUT_VERSION#v}"
@@ -77,6 +88,12 @@ jobs:
           printf 'DOOTV_UPDATE_FEED_URL=%s\n' "$FEED_URL" > .env
           echo "Configured release ${TAG_NAME} (versionCode=${RUN_NUMBER}) with update feed ${FEED_URL}"
 
+          # If app/google-services.json was omitted from git, allow injecting it from GitHub Secret
+          if [ ! -s app/google-services.json ] && [ -n "$GOOGLE_SERVICES_JSON" ]; then
+            printf '%s\n' "$GOOGLE_SERVICES_JSON" > app/google-services.json
+            echo "Injected app/google-services.json from GOOGLE_SERVICES_JSON secret."
+          fi
+
       - name: Prepare debug keystore
         run: |
           if [ -f debug.keystore.base64 ] && [ -s debug.keystore.base64 ]; then
@@ -99,10 +116,20 @@ jobs:
             GRADLE_CMD="gradle"
           fi
 
+          set +e
           "$GRADLE_CMD" :app:assembleDebug \
             -PappVersionCode=${{ steps.meta.outputs.version_code }} \
             -PappVersionName=${{ steps.meta.outputs.version_name }} \
-            --stacktrace
+            --no-configuration-cache \
+            --stacktrace 2>&1 | tee /tmp/gradle-build.log
+          BUILD_STATUS=${PIPESTATUS[0]}
+          set -e
+
+          if [ "$BUILD_STATUS" -ne 0 ]; then
+            ERR_SUMMARY=$(grep -E "^(> |e: |FAILURE:|What went wrong:|Could not |A failure occurred|Caused by:)" /tmp/gradle-build.log | tail -n 12 | tr '\n' ' ')
+            echo "::error title=Gradle Build Failed::${ERR_SUMMARY:-Gradle exited with code $BUILD_STATUS}"
+            exit "$BUILD_STATUS"
+          fi
 
           cp app/build/outputs/apk/debug/app-debug.apk "${{ steps.meta.outputs.apk_name }}"
 
@@ -116,17 +143,37 @@ jobs:
       - name: Publish GitHub Release with APK
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REF_TYPE: ${{ github.ref_type }}
           TAG_NAME: ${{ steps.meta.outputs.tag_name }}
           VERSION_NAME: ${{ steps.meta.outputs.version_name }}
           APK_NAME: ${{ steps.meta.outputs.apk_name }}
         run: |
+          set +e
           if gh release view "$TAG_NAME" >/dev/null 2>&1; then
-            gh release upload "$TAG_NAME" "$APK_NAME" --clobber
-            gh release edit "$TAG_NAME" --latest
+            RELEASE_OUT=$(gh release upload "$TAG_NAME" "$APK_NAME" --clobber 2>&1)
+            RELEASE_STATUS=$?
+            if [ "$RELEASE_STATUS" -eq 0 ]; then
+              gh release edit "$TAG_NAME" --latest >/dev/null 2>&1 || true
+            fi
+          elif [ "$REF_TYPE" = "tag" ]; then
+            RELEASE_OUT=$(gh release create "$TAG_NAME" "$APK_NAME" \
+              --title "DooTV v${VERSION_NAME}" \
+              --generate-notes \
+              --latest 2>&1)
+            RELEASE_STATUS=$?
           else
-            gh release create "$TAG_NAME" "$APK_NAME" \
+            RELEASE_OUT=$(gh release create "$TAG_NAME" "$APK_NAME" \
               --target "$GITHUB_SHA" \
               --title "DooTV v${VERSION_NAME}" \
               --generate-notes \
-              --latest
+              --latest 2>&1)
+            RELEASE_STATUS=$?
+          fi
+          set -e
+
+          if [ "$RELEASE_STATUS" -ne 0 ]; then
+            echo "$RELEASE_OUT"
+            CLEAN_ERR=$(printf '%s' "$RELEASE_OUT" | tr '\n' ' ')
+            echo "::error title=GitHub Release Failed::${CLEAN_ERR}"
+            exit "$RELEASE_STATUS"
           fi
