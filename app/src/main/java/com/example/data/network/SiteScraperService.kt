@@ -172,6 +172,7 @@ class SiteScraperService(cacheDir: File? = null) {
 
   val okHttpClient: OkHttpClient =
     OkHttpClient.Builder()
+      .dns(ResilientDns())
       .cookieJar(memoryCookieJar)
       .dispatcher(
         Dispatcher().apply {

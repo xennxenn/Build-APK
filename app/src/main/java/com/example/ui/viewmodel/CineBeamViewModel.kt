@@ -25,6 +25,7 @@ import com.example.data.model.VideoServerSource
 import com.example.data.network.AdBlocker
 import com.example.data.network.AppUpdateCheckResult
 import com.example.data.network.CloudflareChallengeException
+import com.example.data.network.NetworkStatusHelper
 import com.example.data.network.SiteScraperService
 import com.example.data.repository.CineBeamRepository
 import com.example.ui.screens.AdminDashboardState
@@ -370,17 +371,25 @@ class CineBeamViewModel(
   }
 
   fun playLiveTvChannel(channel: ThaiTvChannel) {
-    val detail = channel.toMovieDetail()
+    val latestChannel = _liveTvChannels.value.firstOrNull { it.id == channel.id } ?: channel
+    val detail = latestChannel.toMovieDetail()
     val firstSource = detail.sources.firstOrNull() ?: return
     streamJob?.cancel()
 
-    val directHeaders =
-      buildMap {
-        put("User-Agent", SiteScraperService.DESKTOP_USER_AGENT)
-        if (channel.refererUrl.isNotBlank()) {
-          put("Referer", channel.refererUrl)
-        }
-      }
+    if (!NetworkStatusHelper.isNetworkAvailable(getApplication())) {
+      _playerSession.value =
+        PlayerSession(
+          detail = detail,
+          currentSource = firstSource,
+          selectedTrack = AudioTrack.THAI_DUB,
+          resumePositionMs = 0L,
+          resolvedStream = null,
+          isResolving = false,
+          errorMessage = "ไม่มีการเชื่อมต่ออินเทอร์เน็ต กรุณาตรวจสอบ Wi-Fi หรืออินเทอร์เน็ตมือถือแล้วกดลองเชื่อมต่อใหม่",
+          isLiveTv = true,
+        )
+      return
+    }
 
     _playerSession.value =
       PlayerSession(
@@ -388,42 +397,98 @@ class CineBeamViewModel(
         currentSource = firstSource,
         selectedTrack = AudioTrack.THAI_DUB,
         resumePositionMs = 0L,
-        resolvedStream =
-          ResolvedStream(
-            streamUrl = firstSource.embedOrPageUrl,
-            isDirectMedia = true,
-            isHls = true,
-            headers = directHeaders,
-            sourceLabel = "ทีวีดิจิตอลไทย • ช่อง ${channel.number}",
-          ),
-        isResolving = false,
+        resolvedStream = null,
+        isResolving = true,
         errorMessage = null,
         isLiveTv = true,
       )
 
-    // Record live TV watch in cloud & local history so Admin & user see it
-    viewModelScope.launch {
-      val saved =
-        repository.recordWatchProgress(
-          movieUrl = detail.url,
-          title = detail.title,
-          thumbnailUrl = channel.logoUrl,
-          backdropUrl = channel.logoUrl,
-          categoryName = "ทีวีดิจิตอลไทย",
-          quality = "LIVE TV",
-          audioTrack = AudioTrack.THAI_DUB,
-          episodeLabel = "ช่อง ${channel.number} • สด",
-          sourceUrl = firstSource.embedOrPageUrl,
-          positionMs = 0L,
-          durationMs = 0L,
-        )
-      cloudUserRepository.upsertWatchHistory(
-        uid = uid,
-        entity = saved,
-        siteName = "ทีวีดิจิตอลไทย",
-        liveTv = true,
-      )
-    }
+    streamJob =
+      viewModelScope.launch {
+        var activeChannel = latestChannel
+        var activeDetail = detail
+        var winning = ThaiDigitalTvCatalog.resolveBestLiveStreamUrl(okHttpClient, activeChannel)
+
+        // If all cached URLs failed (e.g. dead host / rotated CDN), refresh live M3U feeds once and re-probe
+        if (winning == null) {
+          val refreshed = runCatching { repository.fetchLiveTvChannels() }.getOrNull()
+          if (!refreshed.isNullOrEmpty()) {
+            _liveTvChannels.value = refreshed
+            val updatedChannel = refreshed.firstOrNull { it.id == channel.id }
+            if (updatedChannel != null && updatedChannel.streamUrls != activeChannel.streamUrls) {
+              activeChannel = updatedChannel
+              activeDetail = updatedChannel.toMovieDetail()
+              winning = ThaiDigitalTvCatalog.resolveBestLiveStreamUrl(okHttpClient, activeChannel)
+            }
+          }
+        }
+
+        if (winning != null) {
+          val (sourceIdx, liveUrl) = winning
+          val winningSource = activeDetail.sources.getOrNull(sourceIdx) ?: activeDetail.sources.first()
+          val directHeaders =
+            buildMap {
+              put("User-Agent", SiteScraperService.DESKTOP_USER_AGENT)
+              if (activeChannel.refererUrl.isNotBlank()) {
+                put("Referer", activeChannel.refererUrl)
+              }
+            }
+          _playerSession.update { current ->
+            current?.copy(
+              detail = activeDetail,
+              currentSource = winningSource,
+              resolvedStream =
+                ResolvedStream(
+                  streamUrl = liveUrl,
+                  isDirectMedia = true,
+                  isHls = true,
+                  headers = directHeaders,
+                  sourceLabel = "ทีวีดิจิตอลไทย • ช่อง ${activeChannel.number}",
+                ),
+              isResolving = false,
+              errorMessage = null,
+            )
+          }
+
+          // Record live TV watch in cloud & local history so Admin & user see it
+          val saved =
+            repository.recordWatchProgress(
+              movieUrl = activeDetail.url,
+              title = activeDetail.title,
+              thumbnailUrl = activeChannel.logoUrl,
+              backdropUrl = activeChannel.logoUrl,
+              categoryName = "ทีวีดิจิตอลไทย",
+              quality = "LIVE TV",
+              audioTrack = AudioTrack.THAI_DUB,
+              episodeLabel = "ช่อง ${activeChannel.number} • สด",
+              sourceUrl = liveUrl,
+              positionMs = 0L,
+              durationMs = 0L,
+            )
+          cloudUserRepository.upsertWatchHistory(
+            uid = uid,
+            entity = saved,
+            siteName = "ทีวีดิจิตอลไทย",
+            liveTv = true,
+          )
+        } else {
+          val online = NetworkStatusHelper.isNetworkAvailable(getApplication())
+          val msg =
+            if (!online) {
+              "ไม่มีการเชื่อมต่ออินเทอร์เน็ต กรุณาตรวจสอบ Wi-Fi หรือเน็ตมือถือแล้วกดลองเชื่อมต่อใหม่"
+            } else {
+              "ไม่สามารถเชื่อมต่อสตรีมถ่ายทอดสดช่อง ${activeChannel.number} (${activeChannel.name}) ได้ในขณะนี้ เซิร์ฟเวอร์ต้นทางอาจกำลังปิดปรับปรุง กรุณากดลองเชื่อมต่อใหม่หรือเลือกช่องอื่น"
+            }
+          _playerSession.update { current ->
+            current?.copy(
+              detail = activeDetail,
+              isResolving = false,
+              resolvedStream = null,
+              errorMessage = msg,
+            )
+          }
+        }
+      }
   }
 
   fun refreshHomeCatalog(customBaseUrl: String? = null, forceRefresh: Boolean = true) {
@@ -798,17 +863,50 @@ class CineBeamViewModel(
           currentSource = source,
           selectedTrack = source.audioTrack,
           resumePositionMs = 0L,
-          resolvedStream =
-            ResolvedStream(
-              streamUrl = source.embedOrPageUrl,
-              isDirectMedia = true,
-              isHls = true,
-              headers = directHeaders,
-              sourceLabel = source.label,
-            ),
-          isResolving = false,
+          resolvedStream = null,
+          isResolving = true,
+          errorMessage = null,
           isLiveTv = true,
         )
+      streamJob =
+        viewModelScope.launch {
+          val reachable =
+            ThaiDigitalTvCatalog.isStreamUrlReachable(
+              okHttpClient = okHttpClient,
+              url = source.embedOrPageUrl,
+              refererUrl = source.refererUrl,
+            )
+          if (reachable) {
+            _playerSession.update { current ->
+              current?.copy(
+                resolvedStream =
+                  ResolvedStream(
+                    streamUrl = source.embedOrPageUrl,
+                    isDirectMedia = true,
+                    isHls = true,
+                    headers = directHeaders,
+                    sourceLabel = source.label,
+                  ),
+                isResolving = false,
+                errorMessage = null,
+              )
+            }
+          } else {
+            val online = NetworkStatusHelper.isNetworkAvailable(getApplication())
+            _playerSession.update { current ->
+              current?.copy(
+                isResolving = false,
+                resolvedStream = null,
+                errorMessage =
+                  if (!online) {
+                    "ไม่มีการเชื่อมต่ออินเทอร์เน็ต กรุณาตรวจสอบ Wi-Fi หรือเน็ตมือถือแล้วกดลองเชื่อมต่อใหม่"
+                  } else {
+                    "เซิร์ฟเวอร์สตรีมสดนี้ไม่ตอบสนอง กรุณาลองเปลี่ยนสตรีมสำรองหรือกดลองเชื่อมต่อใหม่"
+                  },
+              )
+            }
+          }
+        }
       return
     }
 
@@ -927,6 +1025,14 @@ class CineBeamViewModel(
 
   fun retryCurrentPlaybackAfterVerification() {
     val session = _playerSession.value ?: return
+    if (session.isLiveTv) {
+      val channelId = session.detail.url.substringAfterLast("/")
+      val channel = _liveTvChannels.value.firstOrNull { it.id == channelId }
+      if (channel != null) {
+        playLiveTvChannel(channel)
+        return
+      }
+    }
     repository.clearScraperCaches()
     startPlayback(
       detail = session.detail,

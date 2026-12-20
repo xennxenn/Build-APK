@@ -1,7 +1,11 @@
 package com.example.data.model
 
 import com.example.data.network.SafeUrlValidator
+import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.supervisorScope
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -395,63 +399,159 @@ object ThaiDigitalTvCatalog {
     )
 
   /**
-   * Fetches fresh live stream URLs from the public iptv-org Thailand M3U playlist
-   * and merges any updated backup URLs into the built-in Thai Digital TV lineup.
+   * Fetches fresh live stream URLs from public iptv-org Thailand M3U playlists
+   * and prepends fresh working URLs ahead of older fallback mirrors.
    */
   suspend fun fetchMergedLiveChannels(okHttpClient: OkHttpClient): List<ThaiTvChannel> =
     withContext(Dispatchers.IO) {
       val baseMap = BUILTIN_CHANNELS.associateBy { it.id }.toMutableMap()
-      runCatching {
-        val req = Request.Builder().url(IPTV_THAILAND_M3U_URL).build()
-        okHttpClient.newCall(req).execute().use { resp ->
-          if (!resp.isSuccessful) return@use
-          val lines = resp.body?.string().orEmpty().lines()
-          var pendingId = ""
-          lines.forEach { rawLine ->
-            val line = rawLine.trim()
-            if (line.startsWith("#EXTINF")) {
-              val tvgId = Regex("""tvg-id="([^"]+)"""").find(line)?.groupValues?.getOrNull(1).orEmpty().lowercase()
-              pendingId =
-                when {
-                  tvgId.startsWith("3hd.") -> "3hd"
-                  tvgId.startsWith("channel7.") -> "ch7hd"
-                  tvgId.startsWith("one31.") -> "one31"
-                  tvgId.startsWith("thairathtv.") -> "thairath"
-                  tvgId.startsWith("amarintv.") -> "amarin"
-                  tvgId.startsWith("workpointtv.") -> "workpoint"
-                  tvgId.startsWith("mono29.") -> "mono29"
-                  tvgId.startsWith("mcothd.") -> "mcot"
-                  tvgId.startsWith("pptv") -> "pptv36"
-                  tvgId.startsWith("thaipbs.") -> "thaipbs"
-                  tvgId.startsWith("nbt2hd.") -> "nbt2hd"
-                  tvgId.startsWith("channel5.") -> "tv5hd"
-                  tvgId.startsWith("channel8.") -> "ch8"
-                  tvgId.startsWith("gmm25.") -> "gmm25"
-                  tvgId.startsWith("true4u.") -> "true4u"
-                  tvgId.startsWith("nationtv.") -> "nationtv"
-                  tvgId.startsWith("tnn16.") -> "tnn16"
-                  tvgId.startsWith("jkn18.") -> "jkn18"
-                  tvgId.startsWith("tsports7.") -> "tsports7"
-                  tvgId.startsWith("thaiparliament") -> "parliament10"
-                  tvgId.startsWith("altv.") -> "altv4"
-                  tvgId.startsWith("topnews.") -> "topnews"
-                  tvgId.startsWith("news1.") -> "news1"
-                  else -> ""
+      val discoveredById = mutableMapOf<String, MutableList<String>>()
+      val playlistUrls =
+        listOf(
+          IPTV_THAILAND_M3U_URL,
+          "https://iptv-org.github.io/iptv/languages/tha.m3u",
+        )
+
+      for (playlistUrl in playlistUrls) {
+        runCatching {
+          val req = Request.Builder().url(playlistUrl).build()
+          okHttpClient.newCall(req).execute().use { resp ->
+            if (!resp.isSuccessful) return@use
+            val lines = resp.body?.string().orEmpty().lines()
+            var pendingId = ""
+            lines.forEach { rawLine ->
+              val line = rawLine.trim()
+              if (line.startsWith("#EXTINF")) {
+                val tvgId =
+                  Regex("""tvg-id="([^"]+)"""").find(line)?.groupValues?.getOrNull(1).orEmpty().lowercase()
+                val titleLower = line.substringAfterLast(",").trim().lowercase()
+                pendingId = matchChannelId(tvgId, titleLower)
+              } else if (
+                pendingId.isNotEmpty() &&
+                  line.startsWith("http", ignoreCase = true) &&
+                  SafeUrlValidator.isSafeExternalUrl(line)
+              ) {
+                val list = discoveredById.getOrPut(pendingId) { mutableListOf() }
+                if (!list.contains(line)) {
+                  list.add(line)
                 }
-            } else if (
-              pendingId.isNotEmpty() &&
-                line.startsWith("http", ignoreCase = true) &&
-                SafeUrlValidator.isSafeExternalUrl(line)
-            ) {
-              val existing = baseMap[pendingId]
-              if (existing != null && !existing.streamUrls.contains(line)) {
-                baseMap[pendingId] = existing.copy(streamUrls = existing.streamUrls + line)
+                pendingId = ""
               }
-              pendingId = ""
             }
           }
         }
       }
+
+      discoveredById.forEach { (channelId, freshUrls) ->
+        val existing = baseMap[channelId] ?: return@forEach
+        // Prepend freshly fetched URLs ahead of built-in fallback mirrors, preserving uniqueness
+        val mergedUrls = (freshUrls + existing.streamUrls).distinct()
+        baseMap[channelId] = existing.copy(streamUrls = mergedUrls)
+      }
+
       baseMap.values.sortedBy { it.number }
+    }
+
+  /**
+   * Probes candidate live TV URLs in parallel (DNS + HTTP 2xx + valid HLS/media response)
+   * so ExoPlayer never receives an unresolvable/dead host that crashes with UnknownHostException.
+   */
+  suspend fun resolveBestLiveStreamUrl(
+    okHttpClient: OkHttpClient,
+    channel: ThaiTvChannel,
+    preferredStartIndex: Int = 0,
+  ): Pair<Int, String>? =
+    withContext(Dispatchers.IO) {
+      val urls = channel.streamUrls
+      if (urls.isEmpty()) return@withContext null
+
+      val probeClient =
+        okHttpClient.newBuilder()
+          .connectTimeout(4, TimeUnit.SECONDS)
+          .readTimeout(4, TimeUnit.SECONDS)
+          .writeTimeout(4, TimeUnit.SECONDS)
+          .build()
+
+      val orderedIndices =
+        ((preferredStartIndex.coerceIn(0, urls.lastIndex) until urls.size) +
+          (0 until preferredStartIndex.coerceIn(0, urls.size))).distinct()
+
+      supervisorScope {
+        val results =
+          orderedIndices
+            .map { idx ->
+              async {
+                val candidate = urls[idx]
+                if (isStreamUrlReachable(probeClient, candidate, channel.refererUrl)) {
+                  idx to candidate
+                } else {
+                  null
+                }
+              }
+            }
+            .awaitAll()
+        results.firstOrNull { it != null }
+      }
+    }
+
+  suspend fun isStreamUrlReachable(
+    okHttpClient: OkHttpClient,
+    url: String,
+    refererUrl: String = "",
+  ): Boolean =
+    withContext(Dispatchers.IO) {
+      if (!SafeUrlValidator.isSafeExternalUrl(url)) return@withContext false
+      runCatching {
+        val reqBuilder =
+          Request.Builder()
+            .url(url)
+            .header("User-Agent", com.example.data.network.SiteScraperService.DESKTOP_USER_AGENT)
+            .header("Range", "bytes=0-2047")
+        if (refererUrl.isNotBlank()) {
+          reqBuilder.header("Referer", refererUrl)
+        }
+        okHttpClient.newCall(reqBuilder.build()).execute().use { resp ->
+          if (!resp.isSuccessful && resp.code != 206) return@use false
+          val contentType = resp.header("Content-Type").orEmpty().lowercase()
+          val snippet =
+            runCatching {
+              resp.body?.source()?.let { source ->
+                source.request(1024)
+                source.buffer.clone().readUtf8(minOf(1024L, source.buffer.size))
+              }.orEmpty()
+            }.getOrDefault("")
+          val looksLikeHtmlError =
+            contentType.contains("text/html") && !snippet.contains("#EXTM3U", ignoreCase = true)
+          !looksLikeHtmlError
+        }
+      }.getOrDefault(false)
+    }
+
+  private fun matchChannelId(tvgId: String, titleLower: String): String =
+    when {
+      tvgId.startsWith("3hd.") || titleLower.contains("ch3") || titleLower.contains("3hd") -> "3hd"
+      tvgId.startsWith("channel7.") || titleLower.contains("ch7") || titleLower.contains("7hd") -> "ch7hd"
+      tvgId.startsWith("one31.") || titleLower.contains("one 31") || titleLower.contains("one31") -> "one31"
+      tvgId.startsWith("thairathtv.") || titleLower.contains("thairath") -> "thairath"
+      tvgId.startsWith("amarintv.") || titleLower.contains("amarin") -> "amarin"
+      tvgId.startsWith("workpointtv.") || titleLower.contains("workpoint") -> "workpoint"
+      tvgId.startsWith("mono29.") || titleLower.contains("mono29") || titleLower.contains("mono 29") -> "mono29"
+      tvgId.startsWith("mcothd.") || titleLower.contains("mcot") -> "mcot"
+      tvgId.startsWith("pptv") || titleLower.contains("pptv") -> "pptv36"
+      tvgId.startsWith("thaipbs.") || titleLower.contains("thaipbs") || titleLower.contains("thai pbs") -> "thaipbs"
+      tvgId.startsWith("nbt2hd.") || titleLower.contains("nbt") -> "nbt2hd"
+      tvgId.startsWith("channel5.") || titleLower.contains("tv5") -> "tv5hd"
+      tvgId.startsWith("channel8.") || titleLower.contains("ch8") -> "ch8"
+      tvgId.startsWith("gmm25.") || titleLower.contains("gmm25") || titleLower.contains("gmm 25") -> "gmm25"
+      tvgId.startsWith("true4u.") || titleLower.contains("true4u") -> "true4u"
+      tvgId.startsWith("nationtv.") || titleLower.contains("nation tv") -> "nationtv"
+      tvgId.startsWith("tnn16.") || titleLower.contains("tnn") -> "tnn16"
+      tvgId.startsWith("jkn18.") || titleLower.contains("jkn") -> "jkn18"
+      tvgId.startsWith("tsports7.") || titleLower.contains("t sports") -> "tsports7"
+      tvgId.startsWith("thaiparliament") || titleLower.contains("parliament") -> "parliament10"
+      tvgId.startsWith("altv.") || titleLower.contains("altv") -> "altv4"
+      tvgId.startsWith("topnews.") || titleLower.contains("top news") -> "topnews"
+      tvgId.startsWith("news1.") || titleLower.contains("news1") -> "news1"
+      else -> ""
     }
 }

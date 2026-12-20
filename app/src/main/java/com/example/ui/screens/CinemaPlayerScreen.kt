@@ -46,6 +46,7 @@ import androidx.compose.material.icons.rounded.Language
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.RecordVoiceOver
+import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Replay10
 import androidx.compose.material.icons.rounded.ScreenRotation
 import androidx.compose.material.icons.rounded.Security
@@ -99,12 +100,15 @@ import androidx.media3.datasource.okhttp.OkHttpDataSource
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import androidx.media3.exoplayer.upstream.DefaultLoadErrorHandlingPolicy
 import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
 import com.example.R
 import com.example.data.local.ExternalPlayerPreference
 import com.example.data.model.AudioTrack
 import com.example.data.model.VideoServerSource
+import com.example.data.network.NetworkStatusHelper
+import com.example.data.network.SafeUrlValidator
 import com.example.data.network.SiteScraperService
 import com.example.ui.components.CinemaActionButton
 import com.example.ui.components.CinemaBadge
@@ -121,6 +125,7 @@ import com.example.ui.theme.SapphireAccent
 import com.example.ui.theme.TheaterSnow
 import com.example.ui.util.ExternalPlayerLauncher
 import com.example.ui.viewmodel.PlayerSession
+import java.net.UnknownHostException
 import java.util.Locale
 import kotlinx.coroutines.delay
 import okhttp3.OkHttpClient
@@ -221,9 +226,20 @@ fun CinemaPlayerScreen(
   var lastInteractionToken by remember { mutableIntStateOf(0) }
   var osdFeedbackText by remember { mutableStateOf<String?>(null) }
   var aspectMode by remember { mutableStateOf(VideoAspectMode.ORIGINAL) }
-  var playerError by remember { mutableStateOf<String?>(null) }
+  var playerError by remember(session.currentSource.id, session.resolvedStream?.streamUrl) {
+    mutableStateOf<String?>(null)
+  }
   var isPlaying by remember { mutableStateOf(true) }
   var isBuffering by remember { mutableStateOf(true) }
+
+  // Track sources already attempted for this title/episode so onPlayerError can auto-failover cleanly without loops
+  val attemptedSourceIds =
+    remember(session.detail.url, session.currentSource.episodeLabel, session.selectedTrack) {
+      mutableSetOf<String>()
+    }
+  LaunchedEffect(session.currentSource.id) {
+    attemptedSourceIds.add(session.currentSource.id)
+  }
 
   // Available HLS/DASH video quality options extracted live from ExoPlayer tracks
   var qualityOptions by remember(session.currentSource.id, session.resolvedStream?.streamUrl) {
@@ -324,16 +340,24 @@ fun CinemaPlayerScreen(
     }
   }
 
-  // Build Media3 ExoPlayer with tuned fast-start buffers whenever a direct HLS/MP4 stream is ready
+  // Build Media3 ExoPlayer with tuned fast-start buffers & load retry policy whenever a valid direct stream is ready
   val exoPlayer =
     remember(resolved?.streamUrl, useNativeExoPlayer) {
-      if (!useNativeExoPlayer || resolved == null) {
+      if (
+        !useNativeExoPlayer ||
+          resolved == null ||
+          !SafeUrlValidator.isSafeExternalUrl(resolved.streamUrl)
+      ) {
         null
       } else {
         val dataSourceFactory =
           OkHttpDataSource.Factory(okHttpClient)
             .setUserAgent(resolved.headers["User-Agent"] ?: SiteScraperService.DESKTOP_USER_AGENT)
             .setDefaultRequestProperties(resolved.headers)
+
+        val mediaSourceFactory =
+          DefaultMediaSourceFactory(dataSourceFactory)
+            .setLoadErrorHandlingPolicy(DefaultLoadErrorHandlingPolicy(3))
 
         val loadControl =
           DefaultLoadControl.Builder()
@@ -346,7 +370,7 @@ fun CinemaPlayerScreen(
             .build()
 
         ExoPlayer.Builder(context)
-          .setMediaSourceFactory(DefaultMediaSourceFactory(dataSourceFactory))
+          .setMediaSourceFactory(mediaSourceFactory)
           .setLoadControl(loadControl)
           .build()
           .apply {
@@ -430,8 +454,37 @@ fun CinemaPlayerScreen(
           }
 
           override fun onPlayerError(error: PlaybackException) {
+            val online = NetworkStatusHelper.isNetworkAvailable(context)
+            val isUnknownHost = hasUnknownHostCause(error)
+            val untriedBackup =
+              if (online) {
+                session.detail.sources.firstOrNull { candidate ->
+                  candidate.id !in attemptedSourceIds &&
+                    candidate.audioTrack == session.currentSource.audioTrack &&
+                    candidate.episodeLabel.equals(session.currentSource.episodeLabel, ignoreCase = true)
+                }
+              } else {
+                null
+              }
+
+            if (untriedBackup != null) {
+              attemptedSourceIds.add(untriedBackup.id)
+              osdFeedbackText = "สตรีมหลักขัดข้อง • กำลังสลับไปสตรีมสำรองอัตโนมัติ…"
+              onSwitchSource(untriedBackup, !isLiveStream)
+              return
+            }
+
             playerError =
-              "ไม่สามารถเล่นสตรีมนี้ได้ (${error.errorCodeName}) กรุณาลองเปลี่ยนเซิร์ฟเวอร์ เปิดด้วย VLC/MX Player หรือสลับโปรไฟล์เว็บอื่น"
+              when {
+                !online ->
+                  "ไม่มีการเชื่อมต่ออินเทอร์เน็ต กรุณาตรวจสอบ Wi-Fi หรืออินเทอร์เน็ตมือถือแล้วกดลองเชื่อมต่อใหม่"
+                isUnknownHost ||
+                  error.errorCode == PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED ||
+                  error.errorCode == PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT ->
+                  "ไม่สามารถเชื่อมต่อเซิร์ฟเวอร์สตรีมนี้ได้ (ไม่พบโฮสต์หรือเซิร์ฟเวอร์ต้นทางไม่ตอบสนอง) กรุณากดลองเชื่อมต่อใหม่ เปลี่ยนเซิร์ฟเวอร์ หรือสลับโปรไฟล์เว็บอื่น"
+                else ->
+                  "ไม่สามารถเล่นสตรีมนี้ได้ (${error.errorCodeName}) กรุณากดลองเชื่อมต่อใหม่ เปลี่ยนเซิร์ฟเวอร์ หรือเปิดด้วย VLC/MX Player"
+              }
           }
         }
       exoPlayer.addListener(listener)
@@ -1041,10 +1094,26 @@ fun CinemaPlayerScreen(
               verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
               val hasDirectMedia = resolved != null && resolved.isDirectMedia
-              val focusOnVlc = hasDirectMedia && resolved != null
-              val focusOnSwitchServer = !focusOnVlc && session.detail.sources.size > 1 && !isDbOrServerOutage
-              val focusOnSwitchProfile = !focusOnVlc && !focusOnSwitchServer
+              val focusOnRetry = isLiveStream || !hasDirectMedia
+              val focusOnVlc = !focusOnRetry && hasDirectMedia && resolved != null
+              val focusOnSwitchServer = !focusOnRetry && !focusOnVlc && session.detail.sources.size > 1 && !isDbOrServerOutage
+              val focusOnSwitchProfile = !focusOnRetry && !focusOnVlc && !focusOnSwitchServer
 
+              CinemaActionButton(
+                text = "ลองเชื่อมต่อใหม่",
+                icon = Icons.Rounded.Refresh,
+                primary = focusOnRetry,
+                onClick = {
+                  attemptedSourceIds.clear()
+                  playerError = null
+                  onRetryAfterVerify()
+                },
+                modifier =
+                  Modifier.then(
+                    if (focusOnRetry) Modifier.focusRequester(errorFocusRequester)
+                    else Modifier
+                  ).testTag("player_error_retry"),
+              )
               if (!hasDirectMedia && !isLiveStream) {
                 CinemaActionButton(
                   text = "ดึงสตรีมเข้าแอปอีกครั้ง",
@@ -1054,11 +1123,11 @@ fun CinemaPlayerScreen(
                   modifier = Modifier.testTag("player_error_inapp_extract"),
                 )
               }
-              if (focusOnVlc && resolved != null) {
+              if (hasDirectMedia && resolved != null) {
                 CinemaActionButton(
                   text = "เปิดด้วย VLC / MX",
                   icon = Icons.Rounded.Cast,
-                  primary = true,
+                  primary = focusOnVlc,
                   onClick = {
                     ExternalPlayerLauncher.openWithChooser(
                       context = context,
@@ -1070,8 +1139,10 @@ fun CinemaPlayerScreen(
                     )
                   },
                   modifier =
-                    Modifier.focusRequester(errorFocusRequester)
-                      .testTag("player_error_open_external_player"),
+                    Modifier.then(
+                      if (focusOnVlc) Modifier.focusRequester(errorFocusRequester)
+                      else Modifier
+                    ).testTag("player_error_open_external_player"),
                 )
               }
               if (session.detail.sources.size > 1) {
@@ -1114,7 +1185,7 @@ fun CinemaPlayerScreen(
               CinemaActionButton(
                 text = stringResource(R.string.action_back),
                 icon = Icons.AutoMirrored.Rounded.ArrowBack,
-                primary = isLiveStream && !focusOnSwitchServer && !focusOnVlc,
+                primary = false,
                 onClick = {
                   val (pos, dur) = currentPosAndDur()
                   onClose(pos, dur)
@@ -1781,6 +1852,17 @@ private fun formatPlaybackTime(ms: Long): String {
   } else {
     String.format(Locale.US, "%02d:%02d", minutes, seconds)
   }
+}
+
+private fun hasUnknownHostCause(error: Throwable?): Boolean {
+  var current: Throwable? = error
+  var depth = 0
+  while (current != null && depth < 10) {
+    if (current is UnknownHostException) return true
+    current = current.cause
+    depth++
+  }
+  return false
 }
 
 private tailrec fun Context.findActivity(): Activity? =
