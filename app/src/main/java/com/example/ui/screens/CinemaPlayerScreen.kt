@@ -26,10 +26,13 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
@@ -38,6 +41,7 @@ import androidx.compose.material.icons.rounded.Cast
 import androidx.compose.material.icons.rounded.ClosedCaption
 import androidx.compose.material.icons.rounded.Dns
 import androidx.compose.material.icons.rounded.Forward10
+import androidx.compose.material.icons.rounded.HighQuality
 import androidx.compose.material.icons.rounded.Language
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
@@ -87,6 +91,9 @@ import androidx.media3.common.MediaItem
 import androidx.media3.common.MimeTypes
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
+import androidx.media3.common.TrackGroup
+import androidx.media3.common.TrackSelectionOverride
+import androidx.media3.common.Tracks
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.okhttp.OkHttpDataSource
 import androidx.media3.exoplayer.DefaultLoadControl
@@ -137,8 +144,35 @@ enum class VideoAspectMode(
   STRETCH_FILL("ยืดเต็มจอ", AspectRatioFrameLayout.RESIZE_MODE_FILL, null),
 }
 
+@OptIn(UnstableApi::class)
+data class VideoQualityOption(
+  val id: String,
+  val label: String,
+  val height: Int,
+  val bitrate: Int,
+  val trackGroup: TrackGroup?,
+  val trackIndex: Int,
+) {
+  companion object {
+    val AUTO =
+      VideoQualityOption(
+        id = "auto",
+        label = "อัตโนมัติ",
+        height = 0,
+        bitrate = 0,
+        trackGroup = null,
+        trackIndex = -1,
+      )
+  }
+}
+
 /**
- * 100% Native Media3 ExoPlayer Cinema Screen (WebView-free, Browser-free) with VLC / MX Player external handoff.
+ * 100% Native Media3 ExoPlayer Cinema Screen with:
+ * - Automatic In-App Cloudflare/Embed Stream Unlocking (zero manual button clicks needed)
+ * - Previous & Next Episode navigation
+ * - Video Quality / Resolution selector (HLS variant track override)
+ * - Continuous touch scrubbing AND continuous hold-to-seek D-Pad Left/Right until key release
+ * - Real Aspect Ratio enforcement & VLC/MX Player external handoff
  */
 @OptIn(UnstableApi::class)
 @kotlin.OptIn(ExperimentalLayoutApi::class)
@@ -183,6 +217,7 @@ fun CinemaPlayerScreen(
 
   var showControls by remember { mutableStateOf(true) }
   var showAspectPicker by remember { mutableStateOf(false) }
+  var showQualityPicker by remember { mutableStateOf(false) }
   var lastInteractionToken by remember { mutableIntStateOf(0) }
   var osdFeedbackText by remember { mutableStateOf<String?>(null) }
   var aspectMode by remember { mutableStateOf(VideoAspectMode.ORIGINAL) }
@@ -190,7 +225,30 @@ fun CinemaPlayerScreen(
   var isPlaying by remember { mutableStateOf(true) }
   var isBuffering by remember { mutableStateOf(true) }
 
+  // Available HLS/DASH video quality options extracted live from ExoPlayer tracks
+  var qualityOptions by remember(session.currentSource.id, session.resolvedStream?.streamUrl) {
+    mutableStateOf(listOf(VideoQualityOption.AUTO))
+  }
+  var selectedQualityId by remember(session.currentSource.id, session.resolvedStream?.streamUrl) {
+    mutableStateOf(VideoQualityOption.AUTO.id)
+  }
+  var currentVideoHeight by remember(session.currentSource.id, session.resolvedStream?.streamUrl) {
+    mutableIntStateOf(0)
+  }
+
+  // Continuous hold-to-seek state (shared between D-Pad hold & timeline scrubber)
+  var dpadHoldDirection by remember(session.currentSource.id, session.resolvedStream?.streamUrl) {
+    mutableIntStateOf(0) // -1 rewind, 0 idle, +1 forward
+  }
+  var dpadScrubPositionMs by remember(session.currentSource.id, session.resolvedStream?.streamUrl) {
+    mutableLongStateOf(-1L)
+  }
+  var dpadHoldTicks by remember(session.currentSource.id, session.resolvedStream?.streamUrl) {
+    mutableIntStateOf(0)
+  }
+
   val resolved = session.resolvedStream
+  val isLiveStream = session.isLiveTv
   var forceInternalNow by remember(session.currentSource.id, resolved?.streamUrl) {
     mutableStateOf(false)
   }
@@ -200,6 +258,10 @@ fun CinemaPlayerScreen(
   var showInAppExtractor by remember(session.currentSource.id, resolved?.streamUrl, session.errorMessage) {
     mutableStateOf(false)
   }
+  var autoUnlockAttempted by remember(session.currentSource.id, resolved?.streamUrl, session.errorMessage) {
+    mutableStateOf(false)
+  }
+
   val preferExternalForStream =
     preferredPlayer != ExternalPlayerPreference.INTERNAL_EXO && !forceInternalNow
   val useNativeExoPlayer =
@@ -208,6 +270,25 @@ fun CinemaPlayerScreen(
     resolved != null && resolved.isDirectMedia && preferExternalForStream
   val noDirectStreamFound =
     !session.isResolving && resolved != null && !resolved.isDirectMedia
+  val activeError = playerError ?: session.errorMessage
+
+  val needsAutoUnlock =
+    !session.isResolving &&
+      !isLiveStream &&
+      (noDirectStreamFound ||
+        session.cloudflareChallengeUrl != null ||
+        (activeError != null &&
+          resolved?.isDirectMedia != true &&
+          (activeError.contains("Cloudflare", ignoreCase = true) ||
+            activeError.contains("HTTP 403", ignoreCase = true))))
+
+  // Automatically launch In-App Cloudflare / Source-Selector Stream Extractor (no manual button click required!)
+  LaunchedEffect(needsAutoUnlock, autoUnlockAttempted) {
+    if (needsAutoUnlock && !autoUnlockAttempted && !showInAppExtractor) {
+      autoUnlockAttempted = true
+      showInAppExtractor = true
+    }
+  }
 
   // Auto-launch VLC / MX Player / Video Player Chooser when user selected an external player as default
   LaunchedEffect(showExternalHandoffCard, resolved?.streamUrl) {
@@ -225,18 +306,19 @@ fun CinemaPlayerScreen(
     }
   }
 
-  // Auto-hide Cinema HUD after 5 seconds of inactivity during native playback
-  LaunchedEffect(showControls, lastInteractionToken, isPlaying, useNativeExoPlayer) {
-    if (showControls && isPlaying && useNativeExoPlayer) {
+  // Auto-hide Cinema HUD after 5 seconds of inactivity during native playback (unless actively scrubbing)
+  LaunchedEffect(showControls, lastInteractionToken, isPlaying, useNativeExoPlayer, dpadHoldDirection) {
+    if (showControls && isPlaying && useNativeExoPlayer && dpadHoldDirection == 0) {
       delay(5_000L)
       showControls = false
       showAspectPicker = false
+      showQualityPicker = false
     }
   }
 
-  // Auto-clear OSD visual feedback pill
-  LaunchedEffect(osdFeedbackText) {
-    if (osdFeedbackText != null) {
+  // Auto-clear OSD visual feedback pill once not holding seek
+  LaunchedEffect(osdFeedbackText, dpadHoldDirection) {
+    if (osdFeedbackText != null && dpadHoldDirection == 0) {
       delay(1_200L)
       osdFeedbackText = null
     }
@@ -256,10 +338,10 @@ fun CinemaPlayerScreen(
         val loadControl =
           DefaultLoadControl.Builder()
             .setBufferDurationsMs(
-              10_000, // minBufferMs
-              35_000, // maxBufferMs
-              800, // bufferForPlaybackMs (fast start)
-              1_500, // bufferForPlaybackAfterRebufferMs
+              10_000,
+              35_000,
+              800,
+              1_500,
             )
             .build()
 
@@ -273,7 +355,7 @@ fun CinemaPlayerScreen(
               mediaItemBuilder.setMimeType(MimeTypes.APPLICATION_M3U8)
             }
             setMediaItem(mediaItemBuilder.build())
-            if (session.resumePositionMs > 5_000L) {
+            if (!isLiveStream && session.resumePositionMs > 5_000L) {
               seekTo(session.resumePositionMs)
             }
             playWhenReady = true
@@ -281,6 +363,32 @@ fun CinemaPlayerScreen(
           }
       }
     }
+
+  // Continuous hold-to-seek coroutine: smoothly advances preview timestamp while Left/Right is held down!
+  LaunchedEffect(dpadHoldDirection, exoPlayer) {
+    val player = exoPlayer
+    if (dpadHoldDirection == 0 || player == null || isLiveStream) return@LaunchedEffect
+    val maxDur = player.duration.takeIf { it != C.TIME_UNSET && it > 0L } ?: Long.MAX_VALUE
+    var ticks = 0
+    while (dpadHoldDirection != 0) {
+      delay(140L)
+      ticks++
+      dpadHoldTicks = ticks
+      val stepMs =
+        when {
+          ticks < 6 -> 10_000L
+          ticks < 14 -> 20_000L
+          else -> 30_000L
+        }
+      val base = if (dpadScrubPositionMs >= 0L) dpadScrubPositionMs else player.currentPosition.coerceAtLeast(0L)
+      val nextPos = (base + dpadHoldDirection * stepMs).coerceIn(0L, maxDur)
+      dpadScrubPositionMs = nextPos
+      val dirIcon = if (dpadHoldDirection < 0) "⏪" else "⏩"
+      val durText = if (maxDur != Long.MAX_VALUE) " / ${formatPlaybackTime(maxDur)}" else ""
+      osdFeedbackText = "$dirIcon ${formatPlaybackTime(nextPos)}$durText"
+      lastInteractionToken++
+    }
+  }
 
   DisposableEffect(exoPlayer) {
     if (exoPlayer == null) {
@@ -296,19 +404,43 @@ fun CinemaPlayerScreen(
             isBuffering = state == Player.STATE_BUFFERING
             if (state == Player.STATE_READY) {
               playerError = null
+              val videoSize = exoPlayer.videoSize
+              if (videoSize.height > 0) {
+                currentVideoHeight = videoSize.height
+              }
+            }
+          }
+
+          override fun onTracksChanged(tracks: Tracks) {
+            val extracted = extractVideoQualityOptions(tracks)
+            qualityOptions = extracted
+            val activeHeight =
+              tracks.groups
+                .asSequence()
+                .filter { it.type == C.TRACK_TYPE_VIDEO }
+                .flatMap { group ->
+                  (0 until group.length).asSequence().mapNotNull { idx ->
+                    if (group.isTrackSelected(idx)) group.getTrackFormat(idx).height else null
+                  }
+                }
+                .firstOrNull { it > 0 }
+            if (activeHeight != null) {
+              currentVideoHeight = activeHeight
             }
           }
 
           override fun onPlayerError(error: PlaybackException) {
             playerError =
-              "ไม่สามารถเล่นสตรีมนี้ได้ (${error.errorCodeName}) กรุณาลองเปิดด้วย VLC/MX Player เปลี่ยนเซิร์ฟเวอร์ หรือสลับโปรไฟล์เว็บอื่น"
+              "ไม่สามารถเล่นสตรีมนี้ได้ (${error.errorCodeName}) กรุณาลองเปลี่ยนเซิร์ฟเวอร์ เปิดด้วย VLC/MX Player หรือสลับโปรไฟล์เว็บอื่น"
           }
         }
       exoPlayer.addListener(listener)
       onDispose {
-        val pos = exoPlayer.currentPosition.coerceAtLeast(0L)
-        val dur = exoPlayer.duration.takeIf { it != C.TIME_UNSET && it > 0L } ?: 0L
-        if (pos > 0L) {
+        val pos = if (isLiveStream) 0L else exoPlayer.currentPosition.coerceAtLeast(0L)
+        val dur =
+          if (isLiveStream) 0L
+          else exoPlayer.duration.takeIf { it != C.TIME_UNSET && it > 0L } ?: 0L
+        if (pos > 0L || isLiveStream) {
           onSaveProgress(pos, dur)
         }
         exoPlayer.removeListener(listener)
@@ -318,8 +450,8 @@ fun CinemaPlayerScreen(
   }
 
   // Periodic background auto-save every 10s WITHOUT mutating Compose state on the PlayerView tree
-  LaunchedEffect(exoPlayer) {
-    if (exoPlayer == null) return@LaunchedEffect
+  LaunchedEffect(exoPlayer, isLiveStream) {
+    if (exoPlayer == null || isLiveStream) return@LaunchedEffect
     while (true) {
       delay(10_000L)
       val pos = exoPlayer.currentPosition.coerceAtLeast(0L)
@@ -331,6 +463,7 @@ fun CinemaPlayerScreen(
   }
 
   fun currentPosAndDur(): Pair<Long, Long> {
+    if (isLiveStream) return 0L to 0L
     val pos = exoPlayer?.currentPosition?.coerceAtLeast(0L) ?: session.resumePositionMs
     val dur = exoPlayer?.duration?.takeIf { it != C.TIME_UNSET && it > 0L } ?: 0L
     return pos to dur
@@ -342,21 +475,95 @@ fun CinemaPlayerScreen(
     lastInteractionToken++
   }
 
-  // Find previous / next episodes on the same track
+  fun applyQualityOption(option: VideoQualityOption) {
+    val player = exoPlayer ?: return
+    selectedQualityId = option.id
+    val builder = player.trackSelectionParameters.buildUpon()
+    if (option.trackGroup == null || option.trackIndex < 0) {
+      builder.clearOverridesOfType(C.TRACK_TYPE_VIDEO)
+    } else {
+      builder.setOverrideForType(
+        TrackSelectionOverride(option.trackGroup, listOf(option.trackIndex))
+      )
+    }
+    player.trackSelectionParameters = builder.build()
+    osdFeedbackText = "ความคมชัด: ${option.label}"
+    lastInteractionToken++
+  }
+
+  fun beginContinuousDpadSeek(direction: Int) {
+    val player = exoPlayer ?: return
+    if (isLiveStream) return
+    val maxDur = player.duration.takeIf { it != C.TIME_UNSET && it > 0L } ?: Long.MAX_VALUE
+    val startPos =
+      if (dpadScrubPositionMs >= 0L) dpadScrubPositionMs
+      else player.currentPosition.coerceAtLeast(0L)
+    val initialTarget = (startPos + direction * 10_000L).coerceIn(0L, maxDur)
+    dpadScrubPositionMs = initialTarget
+    dpadHoldDirection = direction
+    dpadHoldTicks = 0
+    showControls = true
+    lastInteractionToken++
+    val dirIcon = if (direction < 0) "⏪" else "⏩"
+    val durText = if (maxDur != Long.MAX_VALUE) " / ${formatPlaybackTime(maxDur)}" else ""
+    osdFeedbackText = "$dirIcon ${formatPlaybackTime(initialTarget)}$durText"
+  }
+
+  fun commitContinuousDpadSeek() {
+    val player = exoPlayer
+    val target = dpadScrubPositionMs
+    dpadHoldDirection = 0
+    dpadHoldTicks = 0
+    if (player != null && target >= 0L && !isLiveStream) {
+      player.seekTo(target)
+      osdFeedbackText = "ข้ามไปที่ ${formatPlaybackTime(target)}"
+    }
+    dpadScrubPositionMs = -1L
+    lastInteractionToken++
+  }
+
+  // Distinct episodes on the current audio track so Previous / Next ALWAYS jumps to a real episode
   val trackSources =
     remember(session.detail.sources, session.selectedTrack) {
       session.detail.sources
         .filter { it.audioTrack == session.selectedTrack }
         .ifEmpty { session.detail.sources }
     }
-  val currentSourceIdx = trackSources.indexOfFirst { it.id == session.currentSource.id }
-  val hasPrevEpisode = currentSourceIdx > 0
-  val hasNextEpisode = currentSourceIdx in 0 until (trackSources.lastIndex)
+  val distinctEpisodes =
+    remember(trackSources) {
+      trackSources.distinctBy { it.episodeLabel.trim().lowercase() }
+    }
+  val currentEpisodeIdx =
+    distinctEpisodes.indexOfFirst {
+      it.episodeLabel.equals(session.currentSource.episodeLabel, ignoreCase = true)
+    }
+  val prevEpisodeSource =
+    if (!isLiveStream && currentEpisodeIdx > 0) distinctEpisodes[currentEpisodeIdx - 1] else null
+  val nextEpisodeSource =
+    if (!isLiveStream && currentEpisodeIdx in 0 until distinctEpisodes.lastIndex) {
+      distinctEpisodes[currentEpisodeIdx + 1]
+    } else {
+      null
+    }
+
+  val selectedQualityLabel =
+    remember(qualityOptions, selectedQualityId, currentVideoHeight) {
+      val chosen = qualityOptions.firstOrNull { it.id == selectedQualityId }
+      if (chosen == null || chosen.id == VideoQualityOption.AUTO.id) {
+        if (currentVideoHeight > 0) "อัตโนมัติ (${formatHeightLabel(currentVideoHeight)})"
+        else "อัตโนมัติ"
+      } else {
+        chosen.label
+      }
+    }
 
   BackHandler {
-    if (showControls && useNativeExoPlayer) {
+    if (showInAppExtractor) {
+      showInAppExtractor = false
+    } else if (showControls && useNativeExoPlayer) {
       showControls = false
       showAspectPicker = false
+      showQualityPicker = false
     } else {
       val (pos, dur) = currentPosAndDur()
       onClose(pos, dur)
@@ -368,7 +575,6 @@ fun CinemaPlayerScreen(
   val handoffFocusRequester = remember { FocusRequester() }
   val choiceFocusRequester = remember { FocusRequester() }
   val errorFocusRequester = remember { FocusRequester() }
-  val activeError = playerError ?: session.errorMessage
 
   // Route TV remote focus cleanly between player root (when HUD hidden) and HUD / overlays (when visible)
   LaunchedEffect(
@@ -377,7 +583,9 @@ fun CinemaPlayerScreen(
     showExternalHandoffCard,
     noDirectStreamFound,
     activeError,
+    showInAppExtractor,
   ) {
+    if (showInAppExtractor) return@LaunchedEffect
     delay(60L)
     when {
       activeError != null -> runCatching { errorFocusRequester.requestFocus() }
@@ -396,12 +604,29 @@ fun CinemaPlayerScreen(
         .focusRequester(rootFocusRequester)
         .focusable()
         .onPreviewKeyEvent { keyEvent ->
-          if (keyEvent.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
           val nativeKey = keyEvent.nativeKeyEvent.keyCode
           val player = exoPlayer
+
+          // Commit continuous hold-to-seek immediately upon key release!
+          if (keyEvent.type == KeyEventType.KeyUp) {
+            if (
+              dpadHoldDirection != 0 &&
+                (nativeKey == AndroidKeyEvent.KEYCODE_DPAD_LEFT ||
+                  nativeKey == AndroidKeyEvent.KEYCODE_DPAD_RIGHT ||
+                  nativeKey == AndroidKeyEvent.KEYCODE_MEDIA_REWIND ||
+                  nativeKey == AndroidKeyEvent.KEYCODE_MEDIA_FAST_FORWARD)
+            ) {
+              commitContinuousDpadSeek()
+              return@onPreviewKeyEvent true
+            }
+            return@onPreviewKeyEvent false
+          }
+
+          if (keyEvent.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
           if (showControls) {
             lastInteractionToken++
           }
+
           when (nativeKey) {
             AndroidKeyEvent.KEYCODE_MEDIA_PLAY_PAUSE,
             AndroidKeyEvent.KEYCODE_SPACE -> {
@@ -435,23 +660,20 @@ fun CinemaPlayerScreen(
             }
 
             AndroidKeyEvent.KEYCODE_MEDIA_REWIND -> {
-              if (useNativeExoPlayer && player != null) {
-                val target = (player.currentPosition - 10_000L).coerceAtLeast(0L)
-                player.seekTo(target)
-                osdFeedbackText = "-10 วิ"
-                lastInteractionToken++
+              if (useNativeExoPlayer && player != null && !isLiveStream) {
+                if (keyEvent.nativeKeyEvent.repeatCount == 0 && dpadHoldDirection == 0) {
+                  beginContinuousDpadSeek(-1)
+                }
                 return@onPreviewKeyEvent true
               }
               false
             }
 
             AndroidKeyEvent.KEYCODE_MEDIA_FAST_FORWARD -> {
-              if (useNativeExoPlayer && player != null) {
-                val dur = player.duration.takeIf { it != C.TIME_UNSET && it > 0L } ?: Long.MAX_VALUE
-                val target = (player.currentPosition + 10_000L).coerceAtMost(dur)
-                player.seekTo(target)
-                osdFeedbackText = "+10 วิ"
-                lastInteractionToken++
+              if (useNativeExoPlayer && player != null && !isLiveStream) {
+                if (keyEvent.nativeKeyEvent.repeatCount == 0 && dpadHoldDirection == 0) {
+                  beginContinuousDpadSeek(+1)
+                }
                 return@onPreviewKeyEvent true
               }
               false
@@ -459,8 +681,8 @@ fun CinemaPlayerScreen(
 
             AndroidKeyEvent.KEYCODE_MEDIA_NEXT,
             AndroidKeyEvent.KEYCODE_CHANNEL_UP -> {
-              if (hasNextEpisode) {
-                onSwitchSource(trackSources[currentSourceIdx + 1], false)
+              if (nextEpisodeSource != null) {
+                onSwitchSource(nextEpisodeSource, false)
                 return@onPreviewKeyEvent true
               }
               false
@@ -468,8 +690,8 @@ fun CinemaPlayerScreen(
 
             AndroidKeyEvent.KEYCODE_MEDIA_PREVIOUS,
             AndroidKeyEvent.KEYCODE_CHANNEL_DOWN -> {
-              if (hasPrevEpisode) {
-                onSwitchSource(trackSources[currentSourceIdx - 1], false)
+              if (prevEpisodeSource != null) {
+                onSwitchSource(prevEpisodeSource, false)
                 return@onPreviewKeyEvent true
               }
               false
@@ -486,23 +708,20 @@ fun CinemaPlayerScreen(
             }
 
             AndroidKeyEvent.KEYCODE_DPAD_LEFT -> {
-              if (useNativeExoPlayer && !showControls && player != null) {
-                val target = (player.currentPosition - 10_000L).coerceAtLeast(0L)
-                player.seekTo(target)
-                osdFeedbackText = "-10 วิ"
-                lastInteractionToken++
+              if (useNativeExoPlayer && player != null && !isLiveStream && (!showControls || dpadHoldDirection != 0)) {
+                if (keyEvent.nativeKeyEvent.repeatCount == 0 && dpadHoldDirection == 0) {
+                  beginContinuousDpadSeek(-1)
+                }
                 return@onPreviewKeyEvent true
               }
               false
             }
 
             AndroidKeyEvent.KEYCODE_DPAD_RIGHT -> {
-              if (useNativeExoPlayer && !showControls && player != null) {
-                val dur = player.duration.takeIf { it != C.TIME_UNSET && it > 0L } ?: Long.MAX_VALUE
-                val target = (player.currentPosition + 10_000L).coerceAtMost(dur)
-                player.seekTo(target)
-                osdFeedbackText = "+10 วิ"
-                lastInteractionToken++
+              if (useNativeExoPlayer && player != null && !isLiveStream && (!showControls || dpadHoldDirection != 0)) {
+                if (keyEvent.nativeKeyEvent.repeatCount == 0 && dpadHoldDirection == 0) {
+                  beginContinuousDpadSeek(+1)
+                }
                 return@onPreviewKeyEvent true
               }
               false
@@ -538,7 +757,10 @@ fun CinemaPlayerScreen(
               indication = null,
             ) {
               showControls = !showControls
-              if (!showControls) showAspectPicker = false
+              if (!showControls) {
+                showAspectPicker = false
+                showQualityPicker = false
+              }
               lastInteractionToken++
             }
           } else {
@@ -556,10 +778,13 @@ fun CinemaPlayerScreen(
       )
     }
 
-    // 2a. External Player Handoff Card (when user selected VLC / MX Player / Chooser as default)
+    // 2a. External Player Handoff Card
     if (showExternalHandoffCard && resolved != null && activeError == null) {
       Box(
-        modifier = Modifier.fillMaxSize().background(ObsidianVoid.copy(alpha = 0.94f)),
+        modifier =
+          Modifier.fillMaxSize()
+            .background(ObsidianVoid.copy(alpha = 0.94f))
+            .windowInsetsPadding(WindowInsets.safeDrawing),
         contentAlignment = Alignment.Center,
       ) {
         Surface(
@@ -660,10 +885,13 @@ fun CinemaPlayerScreen(
       }
     }
 
-    // 2b. No Direct Stream Card — offers 1-tap In-App Cloudflare/Source-Selector Extractor (NO external browser)
-    if (noDirectStreamFound && resolved != null && activeError == null && !showInAppExtractor) {
+    // 2b. Fallback Recovery Card (only shown if user cancelled auto-unlock overlay)
+    if (noDirectStreamFound && resolved != null && activeError == null && !showInAppExtractor && autoUnlockAttempted) {
       Box(
-        modifier = Modifier.fillMaxSize().background(ObsidianVoid.copy(alpha = 0.94f)),
+        modifier =
+          Modifier.fillMaxSize()
+            .background(ObsidianVoid.copy(alpha = 0.94f))
+            .windowInsetsPadding(WindowInsets.safeDrawing),
         contentAlignment = Alignment.Center,
       ) {
         Surface(
@@ -685,7 +913,7 @@ fun CinemaPlayerScreen(
               overflow = TextOverflow.Ellipsis,
             )
             Text(
-              text = "เซิร์ฟเวอร์นี้ต้องยืนยัน Cloudflare หรือกดเลือกต้นทางจากตัวเล่นก่อน สามารถกดปุ่มด้านล่างเพื่อปลดล็อกและดึงสตรีมเข้ามาเล่นในแอปได้ทันที:",
+              text = "ยังไม่ได้รับลิงก์สตรีมจากเซิร์ฟเวอร์นี้ สามารถลองดึงสตรีมอีกครั้ง เปลี่ยนเซิร์ฟเวอร์ หรือสลับโปรไฟล์เว็บอื่นได้:",
               style = MaterialTheme.typography.bodyMedium,
               color = MaterialTheme.colorScheme.onSurfaceVariant,
               textAlign = TextAlign.Center,
@@ -696,7 +924,7 @@ fun CinemaPlayerScreen(
               verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
               CinemaActionButton(
-                text = "ปลดล็อก / เลือกต้นทางเข้าแอป",
+                text = "ดึงสตรีมเข้าแอปอีกครั้ง",
                 icon = Icons.Rounded.Security,
                 primary = true,
                 onClick = { showInAppExtractor = true },
@@ -704,8 +932,7 @@ fun CinemaPlayerScreen(
                   Modifier.focusRequester(choiceFocusRequester)
                     .testTag("player_choice_inapp_extract"),
               )
-              val hasOtherServer = session.detail.sources.size > 1
-              if (hasOtherServer) {
+              if (session.detail.sources.size > 1) {
                 val nextServer =
                   session.detail.sources[
                     (session.detail.sources.indexOfFirst { it.id == session.currentSource.id } + 1) %
@@ -729,20 +956,6 @@ fun CinemaPlayerScreen(
                 },
                 modifier = Modifier.testTag("player_choice_switch_profile"),
               )
-              val alternateTrack =
-                if (session.selectedTrack == AudioTrack.THAI_DUB) AudioTrack.THAI_SUB
-                else AudioTrack.THAI_DUB
-              if (session.detail.availableTracks.contains(alternateTrack)) {
-                CinemaActionButton(
-                  text = "สลับเป็น ${alternateTrack.displayName}",
-                  icon =
-                    if (alternateTrack == AudioTrack.THAI_DUB) Icons.Rounded.RecordVoiceOver
-                    else Icons.Rounded.ClosedCaption,
-                  primary = false,
-                  onClick = { onSwitchAudioTrack(alternateTrack) },
-                  modifier = Modifier.testTag("player_choice_switch_track"),
-                )
-              }
               CinemaActionButton(
                 text = stringResource(R.string.action_back),
                 icon = Icons.AutoMirrored.Rounded.ArrowBack,
@@ -763,7 +976,7 @@ fun CinemaPlayerScreen(
     val showExtractingOverlay =
       session.isResolving || (useNativeExoPlayer && isBuffering && activeError == null)
 
-    if (showExtractingOverlay) {
+    if (showExtractingOverlay && !showInAppExtractor) {
       Box(
         modifier =
           Modifier.fillMaxSize()
@@ -794,10 +1007,13 @@ fun CinemaPlayerScreen(
       }
     }
 
-    // 4. Error Banner with instant recovery controls (NO external browser option)
+    // 4. Error Banner with instant recovery controls
     if (activeError != null && !showInAppExtractor) {
       Box(
-        modifier = Modifier.fillMaxSize().background(ObsidianVoid.copy(alpha = 0.88f)),
+        modifier =
+          Modifier.fillMaxSize()
+            .background(ObsidianVoid.copy(alpha = 0.88f))
+            .windowInsetsPadding(WindowInsets.safeDrawing),
         contentAlignment = Alignment.Center,
       ) {
         Surface(
@@ -820,29 +1036,22 @@ fun CinemaPlayerScreen(
               activeError.contains("database", ignoreCase = true) ||
                 activeError.contains("ฐานข้อมูลล่ม") ||
                 activeError.contains("HTTP 5")
-            val isCloudflareOrLocked =
-              session.cloudflareChallengeUrl != null ||
-                activeError.contains("Cloudflare", ignoreCase = true) ||
-                activeError.contains("HTTP 403", ignoreCase = true)
             FlowRow(
               horizontalArrangement = Arrangement.spacedBy(10.dp, Alignment.CenterHorizontally),
               verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
               val hasDirectMedia = resolved != null && resolved.isDirectMedia
-              val focusOnInAppUnlock = isCloudflareOrLocked && !hasDirectMedia
-              val focusOnVlc = !focusOnInAppUnlock && hasDirectMedia && resolved != null
-              val focusOnSwitchServer = !focusOnInAppUnlock && !focusOnVlc && session.detail.sources.size > 1 && !isDbOrServerOutage
-              val focusOnSwitchProfile = !focusOnInAppUnlock && !focusOnVlc && !focusOnSwitchServer
-              if (isCloudflareOrLocked || !hasDirectMedia) {
+              val focusOnVlc = hasDirectMedia && resolved != null
+              val focusOnSwitchServer = !focusOnVlc && session.detail.sources.size > 1 && !isDbOrServerOutage
+              val focusOnSwitchProfile = !focusOnVlc && !focusOnSwitchServer
+
+              if (!hasDirectMedia && !isLiveStream) {
                 CinemaActionButton(
-                  text = "ปลดล็อก / ดึงสตรีมเข้าแอป",
+                  text = "ดึงสตรีมเข้าแอปอีกครั้ง",
                   icon = Icons.Rounded.Security,
-                  primary = focusOnInAppUnlock,
+                  primary = false,
                   onClick = { showInAppExtractor = true },
-                  modifier =
-                    Modifier.then(
-                      if (focusOnInAppUnlock) Modifier.focusRequester(errorFocusRequester) else Modifier
-                    ).testTag("player_error_inapp_extract"),
+                  modifier = Modifier.testTag("player_error_inapp_extract"),
                 )
               }
               if (focusOnVlc && resolved != null) {
@@ -886,24 +1095,26 @@ fun CinemaPlayerScreen(
                     ).testTag("player_error_switch_server"),
                 )
               }
-              CinemaActionButton(
-                text = "สลับโปรไฟล์เว็บอื่น",
-                icon = Icons.Rounded.Language,
-                primary = focusOnSwitchProfile,
-                onClick = {
-                  val (pos, dur) = currentPosAndDur()
-                  onOpenProfiles(pos, dur)
-                },
-                modifier =
-                  Modifier.then(
-                    if (focusOnSwitchProfile) Modifier.focusRequester(errorFocusRequester)
-                    else Modifier
-                  ).testTag("player_error_switch_profile"),
-              )
+              if (!isLiveStream) {
+                CinemaActionButton(
+                  text = "สลับโปรไฟล์เว็บอื่น",
+                  icon = Icons.Rounded.Language,
+                  primary = focusOnSwitchProfile,
+                  onClick = {
+                    val (pos, dur) = currentPosAndDur()
+                    onOpenProfiles(pos, dur)
+                  },
+                  modifier =
+                    Modifier.then(
+                      if (focusOnSwitchProfile) Modifier.focusRequester(errorFocusRequester)
+                      else Modifier
+                    ).testTag("player_error_switch_profile"),
+                )
+              }
               CinemaActionButton(
                 text = stringResource(R.string.action_back),
                 icon = Icons.AutoMirrored.Rounded.ArrowBack,
-                primary = false,
+                primary = isLiveStream && !focusOnSwitchServer && !focusOnVlc,
                 onClick = {
                   val (pos, dur) = currentPosAndDur()
                   onClose(pos, dur)
@@ -915,7 +1126,7 @@ fun CinemaPlayerScreen(
       }
     }
 
-    // 5. Seek / Aspect Ratio Floating OSD Feedback Pill
+    // 5. Seek / Quality / Aspect Ratio Floating OSD Feedback Pill
     AnimatedVisibility(
       visible = osdFeedbackText != null,
       enter = fadeIn(),
@@ -924,7 +1135,7 @@ fun CinemaPlayerScreen(
     ) {
       Surface(
         shape = RoundedCornerShape(50),
-        color = ObsidianVoid.copy(alpha = 0.86f),
+        color = ObsidianVoid.copy(alpha = 0.88f),
       ) {
         Text(
           text = osdFeedbackText.orEmpty(),
@@ -936,9 +1147,9 @@ fun CinemaPlayerScreen(
       }
     }
 
-    // 6. Cinema HUD Overlay (Native ExoPlayer)
+    // 6. Cinema HUD Overlay (Native ExoPlayer) with Safe Drawing Insets
     AnimatedVisibility(
-      visible = useNativeExoPlayer && showControls && activeError == null,
+      visible = useNativeExoPlayer && showControls && activeError == null && !showInAppExtractor,
       enter = fadeIn(),
       exit = fadeOut(),
       modifier = Modifier.fillMaxSize(),
@@ -954,19 +1165,20 @@ fun CinemaPlayerScreen(
                 1.0f to ObsidianVoid.copy(alpha = 0.94f),
               )
             )
+            .windowInsetsPadding(WindowInsets.safeDrawing)
       ) {
         // Top HUD Bar
         Row(
           modifier =
             Modifier.fillMaxWidth()
               .align(Alignment.TopCenter)
-              .padding(horizontal = 24.dp, vertical = 20.dp),
+              .padding(horizontal = 20.dp, vertical = 14.dp),
           horizontalArrangement = Arrangement.SpaceBetween,
           verticalAlignment = Alignment.CenterVertically,
         ) {
           Row(
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(14.dp),
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
             modifier = Modifier.weight(1f),
           ) {
             CinemaActionButton(
@@ -991,35 +1203,43 @@ fun CinemaPlayerScreen(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalAlignment = Alignment.CenterVertically,
               ) {
-                CinemaBadge(
-                  text = session.selectedTrack.displayName,
-                  containerColor =
-                    if (session.selectedTrack == AudioTrack.THAI_DUB) ProjectorGold
-                    else SapphireAccent,
-                  contentColor = ObsidianVoid,
-                )
+                if (isLiveStream) {
+                  CinemaBadge(
+                    text = "LIVE สด",
+                    containerColor = CinemaCrimson,
+                    contentColor = TheaterSnow,
+                  )
+                } else {
+                  CinemaBadge(
+                    text = session.selectedTrack.displayName,
+                    containerColor =
+                      if (session.selectedTrack == AudioTrack.THAI_DUB) ProjectorGold
+                      else SapphireAccent,
+                    contentColor = ObsidianVoid,
+                  )
+                }
                 CinemaBadge(
                   text = session.currentSource.episodeLabel,
                   containerColor = ObsidianCard,
                   contentColor = TheaterSnow,
                 )
+                if (currentVideoHeight > 0) {
+                  CinemaBadge(
+                    text = formatHeightLabel(currentVideoHeight),
+                    containerColor = EmeraldLive.copy(alpha = 0.24f),
+                    contentColor = EmeraldLive,
+                  )
+                }
                 CinemaBadge(
                   text = aspectMode.label,
                   containerColor = SapphireAccent.copy(alpha = 0.22f),
                   contentColor = SapphireAccent,
                 )
-                if (adBlockEnabled) {
-                  CinemaBadge(
-                    text = stringResource(R.string.badge_ad_free),
-                    containerColor = EmeraldLive.copy(alpha = 0.22f),
-                    contentColor = EmeraldLive,
-                  )
-                }
               }
             }
           }
 
-          Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+          Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             if (resolved != null && resolved.isDirectMedia) {
               CinemaActionButton(
                 text = "VLC / MX",
@@ -1059,19 +1279,54 @@ fun CinemaPlayerScreen(
           }
         }
 
-        // Bottom HUD Bar: Aspect Ratio Quick Bar + Isolated Timeline Scrubber + Controls
+        // Bottom HUD Bar: Quality Picker + Aspect Picker + Smooth Scrubbing Timeline + Controls
         Column(
           modifier =
             Modifier.fillMaxWidth()
               .align(Alignment.BottomCenter)
-              .padding(horizontal = 24.dp, vertical = 20.dp),
+              .padding(horizontal = 20.dp, vertical = 14.dp),
           verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
-          // Direct Aspect Ratio Selector Row (visible when toggled so user can pick ต้นฉบับ / 16:9 / 4:3 / 21:9 / ซูม / ยืด with 1 click)
+          // Video Quality / Resolution Picker Row
+          AnimatedVisibility(visible = showQualityPicker) {
+            Surface(
+              shape = RoundedCornerShape(14.dp),
+              color = ObsidianCard.copy(alpha = 0.94f),
+              modifier = Modifier.fillMaxWidth(),
+            ) {
+              Column(
+                modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+              ) {
+                Text(
+                  text = "เลือกความคมชัดวิดีโอ",
+                  style = MaterialTheme.typography.labelLarge,
+                  color = ProjectorGold,
+                  fontWeight = FontWeight.Bold,
+                )
+                FlowRow(
+                  horizontalArrangement = Arrangement.spacedBy(8.dp),
+                  verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                  qualityOptions.forEach { option ->
+                    CinemaFilterChip(
+                      label = option.label,
+                      selected = selectedQualityId == option.id,
+                      accentColor = EmeraldLive,
+                      onClick = { applyQualityOption(option) },
+                      modifier = Modifier.testTag("player_quality_option_${option.id}"),
+                    )
+                  }
+                }
+              }
+            }
+          }
+
+          // Aspect Ratio Picker Row
           AnimatedVisibility(visible = showAspectPicker) {
             Surface(
               shape = RoundedCornerShape(14.dp),
-              color = ObsidianCard.copy(alpha = 0.92f),
+              color = ObsidianCard.copy(alpha = 0.94f),
               modifier = Modifier.fillMaxWidth(),
             ) {
               FlowRow(
@@ -1092,13 +1347,16 @@ fun CinemaPlayerScreen(
             }
           }
 
-          // Isolated 1-second Timeline Scrubber (does NOT recompose PlayerView!)
-          if (exoPlayer != null) {
+          // Smooth Interactive Timeline Scrubber (hidden for live TV broadcasts)
+          if (exoPlayer != null && !isLiveStream) {
             PlayerTimelineScrubber(
               exoPlayer = exoPlayer,
               initialPositionMs = session.resumePositionMs,
+              externalPreviewPositionMs = dpadScrubPositionMs,
               onInteraction = { lastInteractionToken++ },
               onSeekFeedback = { osdFeedbackText = it },
+              onBeginDpadHold = { dir -> beginContinuousDpadSeek(dir) },
+              onCommitDpadHold = { commitContinuousDpadSeek() },
             )
           }
 
@@ -1107,7 +1365,7 @@ fun CinemaPlayerScreen(
             horizontalArrangement = Arrangement.spacedBy(10.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp),
           ) {
-            if (exoPlayer != null) {
+            if (exoPlayer != null && !isLiveStream) {
               CinemaActionButton(
                 text = "-10 วิ",
                 icon = Icons.Rounded.Replay10,
@@ -1120,6 +1378,9 @@ fun CinemaPlayerScreen(
                 },
                 modifier = Modifier.testTag("player_rewind_button"),
               )
+            }
+
+            if (exoPlayer != null) {
               CinemaActionButton(
                 text = if (isPlaying) "หยุดชั่วคราว" else "เล่นต่อ",
                 icon = if (isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
@@ -1132,6 +1393,9 @@ fun CinemaPlayerScreen(
                   Modifier.focusRequester(playPauseFocusRequester)
                     .testTag("player_play_pause_button"),
               )
+            }
+
+            if (exoPlayer != null && !isLiveStream) {
               CinemaActionButton(
                 text = "+10 วิ",
                 icon = Icons.Rounded.Forward10,
@@ -1147,29 +1411,62 @@ fun CinemaPlayerScreen(
               )
             }
 
-            if (hasPrevEpisode) {
+            // Previous Episode Button
+            if (prevEpisodeSource != null) {
               CinemaActionButton(
                 text = stringResource(R.string.player_prev_episode),
                 icon = Icons.Rounded.SkipPrevious,
                 primary = false,
-                onClick = { onSwitchSource(trackSources[currentSourceIdx - 1], false) },
+                onClick = { onSwitchSource(prevEpisodeSource, false) },
                 modifier = Modifier.testTag("player_prev_ep_button"),
               )
             }
-            if (hasNextEpisode) {
+
+            // Next Episode Button
+            if (nextEpisodeSource != null) {
               CinemaActionButton(
                 text = stringResource(R.string.player_next_episode),
                 icon = Icons.Rounded.SkipNext,
                 primary = false,
-                onClick = { onSwitchSource(trackSources[currentSourceIdx + 1], false) },
+                onClick = { onSwitchSource(nextEpisodeSource, false) },
                 modifier = Modifier.testTag("player_next_ep_button"),
               )
             }
 
+            // Video Quality Selector Button
+            CinemaActionButton(
+              text = "ความคมชัด: $selectedQualityLabel",
+              icon = Icons.Rounded.HighQuality,
+              primary = false,
+              selected = showQualityPicker || selectedQualityId != VideoQualityOption.AUTO.id,
+              onClick = {
+                lastInteractionToken++
+                showQualityPicker = !showQualityPicker
+                if (showQualityPicker) showAspectPicker = false
+              },
+              modifier = Modifier.testTag("player_quality_button"),
+            )
+
+            // Aspect Ratio Toggle Button
+            CinemaActionButton(
+              text = "สัดส่วน: ${aspectMode.label}",
+              icon = Icons.Rounded.AspectRatio,
+              primary = false,
+              selected = aspectMode != VideoAspectMode.ORIGINAL || showAspectPicker,
+              onClick = {
+                val modes = VideoAspectMode.entries
+                val nextMode = modes[(modes.indexOf(aspectMode) + 1) % modes.size]
+                applyAspectMode(nextMode)
+                showAspectPicker = true
+                showQualityPicker = false
+              },
+              modifier = Modifier.testTag("player_aspect_button"),
+            )
+
             val alternateTrack =
               if (session.selectedTrack == AudioTrack.THAI_DUB) AudioTrack.THAI_SUB
               else AudioTrack.THAI_DUB
-            if (session.detail.availableTracks.contains(alternateTrack)) {
+            if (!isLiveStream && session.detail.availableTracks.contains(alternateTrack)) {
               CinemaActionButton(
                 text = "สลับเป็น ${alternateTrack.displayName}",
                 icon =
@@ -1189,31 +1486,18 @@ fun CinemaPlayerScreen(
                 text = stringResource(R.string.player_switch_server),
                 icon = Icons.Rounded.Dns,
                 primary = false,
-                onClick = { onSwitchSource(session.detail.sources[nextServerIdx], true) },
+                onClick = { onSwitchSource(session.detail.sources[nextServerIdx], !isLiveStream) },
                 modifier = Modifier.testTag("player_switch_server_button"),
               )
             }
-
-            // Aspect Ratio Toggle Button: cycles immediately AND opens direct picker chips!
-            CinemaActionButton(
-              text = "สัดส่วน: ${aspectMode.label}",
-              icon = Icons.Rounded.AspectRatio,
-              primary = false,
-              selected = aspectMode != VideoAspectMode.ORIGINAL || showAspectPicker,
-              onClick = {
-                val modes = VideoAspectMode.entries
-                val nextMode = modes[(modes.indexOf(aspectMode) + 1) % modes.size]
-                applyAspectMode(nextMode)
-                showAspectPicker = true
-              },
-              modifier = Modifier.testTag("player_aspect_button"),
-            )
           }
 
           Text(
-            text = stringResource(R.string.player_remote_hint),
+            text =
+              if (isLiveStream) "รีโมท: OK เล่น/หยุด • บน/ล่าง เมนูความคมชัด/สัดส่วนจอ • กลับ ออก"
+              else "รีโมท: กดค้าง ซ้าย/ขวา เพื่อกรอต่อเนื่องจนกว่าจะปล่อย • OK เล่น/หยุด • ลากแถบเวลาเพื่อเลื่อน",
             style = MaterialTheme.typography.labelSmall,
-            color = Color.White.copy(alpha = 0.62f),
+            color = Color.White.copy(alpha = 0.66f),
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
           )
@@ -1221,37 +1505,74 @@ fun CinemaPlayerScreen(
       }
     }
 
-    // 6. On-demand In-App Cloudflare & Source-Selecting Stream Extractor (hands stream straight to ExoPlayer)
+    // 7. Automatic In-App Cloudflare & Source-Selecting Stream Extractor
     if (showInAppExtractor) {
       val extractorUrl =
         session.cloudflareChallengeUrl
           ?: resolved?.streamUrl?.takeIf { !resolved.isDirectMedia }
           ?: session.currentSource.embedOrPageUrl
-      InAppStreamExtractorOverlay(
-        targetUrl = extractorUrl,
-        refererUrl = session.currentSource.refererUrl,
-        title = "${session.detail.title} • ดึงสตรีมเข้าแอป",
-        mode = InAppExtractorMode.CAPTURE_STREAM,
-        onStreamCaptured = { capturedUrl, capturedHeaders ->
-          showInAppExtractor = false
-          playerError = null
-          onStreamCaptured(capturedUrl, capturedHeaders)
-        },
-        onCloudflareVerified = {
-          showInAppExtractor = false
-          playerError = null
-          onRetryAfterVerify()
-        },
-        onClose = { showInAppExtractor = false },
-      )
+      Box(modifier = Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing)) {
+        InAppStreamExtractorOverlay(
+          targetUrl = extractorUrl,
+          refererUrl = session.currentSource.refererUrl,
+          title = "${session.detail.title} • กำลังดึงสตรีมเข้าแอปอัตโนมัติ",
+          mode = InAppExtractorMode.CAPTURE_STREAM,
+          onStreamCaptured = { capturedUrl, capturedHeaders ->
+            showInAppExtractor = false
+            playerError = null
+            onStreamCaptured(capturedUrl, capturedHeaders)
+          },
+          onCloudflareVerified = {
+            showInAppExtractor = false
+            playerError = null
+            onRetryAfterVerify()
+          },
+          onClose = { showInAppExtractor = false },
+        )
+      }
     }
   }
 }
 
+@OptIn(UnstableApi::class)
+private fun extractVideoQualityOptions(tracks: Tracks): List<VideoQualityOption> {
+  val bestByHeight = linkedMapOf<Int, VideoQualityOption>()
+  tracks.groups.forEach { group ->
+    if (group.type != C.TRACK_TYPE_VIDEO) return@forEach
+    for (i in 0 until group.length) {
+      if (!group.isTrackSupported(i)) continue
+      val format = group.getTrackFormat(i)
+      val height = format.height
+      if (height <= 0) continue
+      val bitrate = format.bitrate.coerceAtLeast(0)
+      val existing = bestByHeight[height]
+      if (existing == null || bitrate > existing.bitrate) {
+        bestByHeight[height] =
+          VideoQualityOption(
+            id = "h_$height",
+            label = formatHeightLabel(height),
+            height = height,
+            bitrate = bitrate,
+            trackGroup = group.mediaTrackGroup,
+            trackIndex = i,
+          )
+      }
+    }
+  }
+  val sorted = bestByHeight.values.sortedByDescending { it.height }
+  return listOf(VideoQualityOption.AUTO) + sorted
+}
+
+private fun formatHeightLabel(height: Int): String =
+  when {
+    height >= 2160 -> "4K (2160p)"
+    height >= 1440 -> "2K (1440p)"
+    else -> "${height}p"
+  }
+
 /**
  * Physically sizes the PlayerView viewport to the requested aspect ratio (16:9, 4:3, 21:9)
- * or fills the screen for Original (FIT), Zoom (ZOOM), and Stretch (FILL) so switching modes
- * always produces an immediate, unmistakable visual change on both TV and mobile screens.
+ * or fills the screen for Original (FIT), Zoom (ZOOM), and Stretch (FILL).
  */
 @OptIn(UnstableApi::class)
 @Composable
@@ -1321,14 +1642,17 @@ private fun AspectEnforcedVideoSurface(
 }
 
 /**
- * Isolated playback progress scrubber so its 1-second timer never recomposes the video surface.
+ * Isolated smooth timeline scrubber supporting BOTH touch-drag preview & continuous D-Pad hold-to-seek.
  */
 @Composable
 private fun PlayerTimelineScrubber(
   exoPlayer: ExoPlayer,
   initialPositionMs: Long,
+  externalPreviewPositionMs: Long,
   onInteraction: () -> Unit,
   onSeekFeedback: (String) -> Unit,
+  onBeginDpadHold: (Int) -> Unit,
+  onCommitDpadHold: () -> Unit,
 ) {
   var currentPositionMs by remember(exoPlayer) {
     mutableLongStateOf(exoPlayer.currentPosition.coerceAtLeast(initialPositionMs))
@@ -1336,20 +1660,30 @@ private fun PlayerTimelineScrubber(
   var totalDurationMs by remember(exoPlayer) {
     mutableLongStateOf(exoPlayer.duration.takeIf { it != C.TIME_UNSET && it > 0L } ?: 0L)
   }
+  var isTouchDragging by remember(exoPlayer) { mutableStateOf(false) }
+  var touchDragPositionMs by remember(exoPlayer) { mutableLongStateOf(0L) }
 
   LaunchedEffect(exoPlayer) {
     while (true) {
-      currentPositionMs = exoPlayer.currentPosition.coerceAtLeast(0L)
+      if (!isTouchDragging && externalPreviewPositionMs < 0L) {
+        currentPositionMs = exoPlayer.currentPosition.coerceAtLeast(0L)
+      }
       val dur = exoPlayer.duration
       if (dur != C.TIME_UNSET && dur > 0L) {
         totalDurationMs = dur
       }
-      delay(1_000L)
+      delay(500L)
     }
   }
 
+  val displayedPosMs =
+    when {
+      isTouchDragging -> touchDragPositionMs
+      externalPreviewPositionMs >= 0L -> externalPreviewPositionMs
+      else -> currentPositionMs
+    }
   val safeDuration = totalDurationMs.coerceAtLeast(1L)
-  val sliderProgress = (currentPositionMs.toFloat() / safeDuration.toFloat()).coerceIn(0f, 1f)
+  val sliderProgress = (displayedPosMs.toFloat() / safeDuration.toFloat()).coerceIn(0f, 1f)
   val sliderInteractionSource = remember { MutableInteractionSource() }
   val isSliderFocused by sliderInteractionSource.collectIsFocusedAsState()
 
@@ -1366,46 +1700,61 @@ private fun PlayerTimelineScrubber(
     horizontalArrangement = Arrangement.spacedBy(12.dp),
   ) {
     Text(
-      text = formatPlaybackTime(currentPositionMs),
+      text = formatPlaybackTime(displayedPosMs),
       style = MaterialTheme.typography.labelLarge,
-      color = TheaterSnow,
+      color = if (isTouchDragging || externalPreviewPositionMs >= 0L) ProjectorGold else TheaterSnow,
+      fontWeight = if (isTouchDragging || externalPreviewPositionMs >= 0L) FontWeight.Bold else FontWeight.Medium,
     )
     Slider(
       value = sliderProgress,
       onValueChange = { fraction ->
         onInteraction()
+        isTouchDragging = true
         val targetMs = (fraction * safeDuration).toLong()
-        currentPositionMs = targetMs
-        exoPlayer.seekTo(targetMs)
+        touchDragPositionMs = targetMs
+        val durText = if (totalDurationMs > 0L) " / ${formatPlaybackTime(totalDurationMs)}" else ""
+        onSeekFeedback("${formatPlaybackTime(targetMs)}$durText")
+      },
+      onValueChangeFinished = {
+        onInteraction()
+        exoPlayer.seekTo(touchDragPositionMs)
+        currentPositionMs = touchDragPositionMs
+        isTouchDragging = false
       },
       interactionSource = sliderInteractionSource,
       colors =
         SliderDefaults.colors(
-          thumbColor = if (isSliderFocused) FocusRingWhite else CinemaCrimson,
+          thumbColor = if (isSliderFocused || isTouchDragging) FocusRingWhite else CinemaCrimson,
           activeTrackColor = CinemaCrimson,
           inactiveTrackColor = Color.White.copy(alpha = 0.26f),
         ),
       modifier =
         Modifier.weight(1f)
           .onPreviewKeyEvent { keyEvent ->
+            val keyCode = keyEvent.nativeKeyEvent.keyCode
+            if (keyEvent.type == KeyEventType.KeyUp) {
+              if (
+                keyCode == AndroidKeyEvent.KEYCODE_DPAD_LEFT ||
+                  keyCode == AndroidKeyEvent.KEYCODE_DPAD_RIGHT
+              ) {
+                onCommitDpadHold()
+                return@onPreviewKeyEvent true
+              }
+              return@onPreviewKeyEvent false
+            }
             if (keyEvent.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
-            when (keyEvent.nativeKeyEvent.keyCode) {
+            when (keyCode) {
               AndroidKeyEvent.KEYCODE_DPAD_LEFT -> {
-                onInteraction()
-                val target = (exoPlayer.currentPosition - 10_000L).coerceAtLeast(0L)
-                exoPlayer.seekTo(target)
-                currentPositionMs = target
-                onSeekFeedback("-10 วิ")
+                if (keyEvent.nativeKeyEvent.repeatCount == 0) {
+                  onBeginDpadHold(-1)
+                }
                 true
               }
 
               AndroidKeyEvent.KEYCODE_DPAD_RIGHT -> {
-                onInteraction()
-                val maxDur = totalDurationMs.takeIf { it > 0L } ?: Long.MAX_VALUE
-                val target = (exoPlayer.currentPosition + 10_000L).coerceAtMost(maxDur)
-                exoPlayer.seekTo(target)
-                currentPositionMs = target
-                onSeekFeedback("+10 วิ")
+                if (keyEvent.nativeKeyEvent.repeatCount == 0) {
+                  onBeginDpadHold(+1)
+                }
                 true
               }
 

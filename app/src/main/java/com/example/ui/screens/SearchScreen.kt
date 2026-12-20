@@ -1,8 +1,11 @@
 package com.example.ui.screens
 
+import android.view.KeyEvent as AndroidKeyEvent
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -24,6 +27,8 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Clear
 import androidx.compose.material.icons.rounded.ExpandMore
+import androidx.compose.material.icons.rounded.Public
+import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
@@ -32,7 +37,6 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
-import android.view.KeyEvent as AndroidKeyEvent
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -48,6 +52,7 @@ import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.input.ImeAction
@@ -59,6 +64,7 @@ import com.example.ui.components.CinemaActionButton
 import com.example.ui.components.CinemaFilterChip
 import com.example.ui.components.CinemaPosterCard
 import com.example.ui.theme.CinemaCrimson
+import com.example.ui.theme.EmeraldLive
 import com.example.ui.theme.FocusRingWhite
 import com.example.ui.theme.ObsidianCard
 import com.example.ui.theme.ObsidianOutline
@@ -69,18 +75,21 @@ import kotlinx.coroutines.delay
 private val QUICK_SEARCH_TAGS =
   listOf("พากย์ไทย", "ซับไทย", "ซีรี่ย์เกาหลี", "ซีรี่ย์จีน", "อนิเมะ", "แอคชั่น", "2026", "Netflix")
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun SearchScreen(
   state: SearchUiState,
   isWideLayout: Boolean,
   onQueryChange: (String) -> Unit,
   onSearchSubmit: (String?) -> Unit,
+  onSearchAllSites: (String?) -> Unit = { onSearchSubmit(it) },
   onMovieClick: (MovieItem) -> Unit,
   onLoadMore: () -> Unit,
   modifier: Modifier = Modifier,
 ) {
   val horizontalPad = if (isWideLayout) 28.dp else 16.dp
   val focusManager = LocalFocusManager.current
+  val keyboardController = LocalSoftwareKeyboardController.current
 
   Column(modifier = modifier.fillMaxSize().padding(top = 16.dp)) {
     Text(
@@ -97,8 +106,8 @@ fun SearchScreen(
       modifier =
         Modifier.fillMaxWidth()
           .padding(horizontal = horizontalPad)
-          .widthIn(max = 780.dp),
-      horizontalArrangement = Arrangement.spacedBy(12.dp),
+          .widthIn(max = 820.dp),
+      horizontalArrangement = Arrangement.spacedBy(10.dp),
       verticalAlignment = Alignment.CenterVertically,
     ) {
       OutlinedTextField(
@@ -141,7 +150,13 @@ fun SearchScreen(
             cursorColor = CinemaCrimson,
           ),
         keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
-        keyboardActions = KeyboardActions(onSearch = { onSearchSubmit(null) }),
+        keyboardActions =
+          KeyboardActions(
+            onSearch = {
+              keyboardController?.hide()
+              onSearchSubmit(null)
+            }
+          ),
         modifier =
           Modifier.weight(1f)
             .onPreviewKeyEvent { keyEvent ->
@@ -165,34 +180,64 @@ fun SearchScreen(
         text = stringResource(R.string.search_button),
         icon = Icons.Rounded.Search,
         primary = true,
-        onClick = { onSearchSubmit(null) },
+        onClick = {
+          keyboardController?.hide()
+          onSearchSubmit(null)
+        },
         modifier = Modifier.testTag("search_submit_button"),
       )
     }
 
-    Spacer(modifier = Modifier.height(14.dp))
+    Spacer(modifier = Modifier.height(12.dp))
 
-    // Quick Tag Chips (easy for TV remote users without typing!)
+    // Quick Tag Chips + Cross-Site Search chip
     LazyRow(
       contentPadding = PaddingValues(horizontal = horizontalPad),
       horizontalArrangement = Arrangement.spacedBy(10.dp),
     ) {
+      item(key = "search_all_sites_chip") {
+        CinemaFilterChip(
+          label = "ค้นหาทุกเว็บฟรีพร้อมกัน",
+          selected = state.searchedAcrossAllSites,
+          accentColor = EmeraldLive,
+          onClick = {
+            keyboardController?.hide()
+            if (state.query.isNotBlank()) {
+              onSearchAllSites(state.query)
+            }
+          },
+          modifier = Modifier.testTag("search_all_sites_chip"),
+        )
+      }
       items(QUICK_SEARCH_TAGS) { tag ->
         CinemaFilterChip(
           label = tag,
           selected = state.query.equals(tag, ignoreCase = true),
-          onClick = { onSearchSubmit(tag) },
+          onClick = {
+            keyboardController?.hide()
+            onSearchSubmit(tag)
+          },
           modifier = Modifier.testTag("quick_search_$tag"),
         )
       }
     }
 
-    Spacer(modifier = Modifier.height(18.dp))
+    Spacer(modifier = Modifier.height(16.dp))
 
     when {
       state.isSearching && state.results.isEmpty() -> {
         Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-          CircularProgressIndicator(color = CinemaCrimson)
+          Column(
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+          ) {
+            CircularProgressIndicator(color = CinemaCrimson)
+            Text(
+              text = "กำลังค้นหา \"${state.query}\"…",
+              style = MaterialTheme.typography.bodyMedium,
+              color = TheaterSnow,
+            )
+          }
         }
       }
 
@@ -210,22 +255,63 @@ fun SearchScreen(
 
       state.error != null -> {
         Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-          Text(
-            text = state.error,
-            style = MaterialTheme.typography.titleMedium,
-            color = CinemaCrimson,
-            textAlign = TextAlign.Center,
-          )
+          Column(
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(14.dp),
+            modifier = Modifier.padding(24.dp),
+          ) {
+            Text(
+              text = state.error,
+              style = MaterialTheme.typography.titleMedium,
+              color = TheaterSnow,
+              textAlign = TextAlign.Center,
+            )
+            FlowRow(
+              horizontalArrangement = Arrangement.spacedBy(10.dp, Alignment.CenterHorizontally),
+              verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+              CinemaActionButton(
+                text = "ค้นหาจากทุกเว็บฟรี",
+                icon = Icons.Rounded.Public,
+                primary = true,
+                onClick = { onSearchAllSites(state.query) },
+                modifier = Modifier.testTag("search_error_all_sites_button"),
+              )
+              CinemaActionButton(
+                text = "ลองค้นหาใหม่",
+                icon = Icons.Rounded.Refresh,
+                primary = false,
+                onClick = { onSearchSubmit(state.query) },
+                modifier = Modifier.testTag("search_error_retry_button"),
+              )
+            }
+          }
         }
       }
 
       state.results.isEmpty() -> {
         Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-          Text(
-            text = "${stringResource(R.string.search_no_results)} \"${state.query}\"",
-            style = MaterialTheme.typography.titleMedium,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-          )
+          Column(
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(14.dp),
+            modifier = Modifier.padding(24.dp),
+          ) {
+            Text(
+              text = "${stringResource(R.string.search_no_results)} \"${state.query}\"",
+              style = MaterialTheme.typography.titleMedium,
+              color = MaterialTheme.colorScheme.onSurfaceVariant,
+              textAlign = TextAlign.Center,
+            )
+            if (!state.searchedAcrossAllSites) {
+              CinemaActionButton(
+                text = "ค้นหาในเว็บฟรีอื่นทั้งหมด",
+                icon = Icons.Rounded.Public,
+                primary = true,
+                onClick = { onSearchAllSites(state.query) },
+                modifier = Modifier.testTag("search_empty_all_sites_button"),
+              )
+            }
+          }
         }
       }
 

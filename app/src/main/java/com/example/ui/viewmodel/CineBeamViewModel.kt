@@ -2,7 +2,12 @@ package com.example.ui.viewmodel
 
 import android.app.Application
 import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
+import com.example.data.firebase.AdminAccessPolicy
+import com.example.data.firebase.CloudUserProfile
+import com.example.data.firebase.CloudUserRepository
 import com.example.data.local.AppDatabase
 import com.example.data.local.AppPreferences
 import com.example.data.local.SiteProfileEntity
@@ -14,12 +19,16 @@ import com.example.data.model.MovieDetail
 import com.example.data.model.MovieItem
 import com.example.data.model.ResolvedStream
 import com.example.data.model.SiteCategory
+import com.example.data.model.ThaiDigitalTvCatalog
+import com.example.data.model.ThaiTvChannel
 import com.example.data.model.VideoServerSource
 import com.example.data.network.AdBlocker
 import com.example.data.network.AppUpdateCheckResult
 import com.example.data.network.CloudflareChallengeException
 import com.example.data.network.SiteScraperService
 import com.example.data.repository.CineBeamRepository
+import com.example.ui.screens.AdminDashboardState
+import com.google.firebase.auth.FirebaseUser
 import java.io.File
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
@@ -28,6 +37,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
@@ -36,12 +46,14 @@ import okhttp3.OkHttpClient
 
 enum class PrimaryTab {
   HOME,
+  LIVE_TV,
   CATEGORY_VIEW,
   SEARCH,
   FAVORITES,
   HISTORY,
   PROFILES,
   SETTINGS,
+  ADMIN,
 }
 
 sealed interface UiLoadState<out T> {
@@ -71,6 +83,7 @@ data class SearchUiState(
   val hasNextPage: Boolean = false,
   val isSearching: Boolean = false,
   val hasSearched: Boolean = false,
+  val searchedAcrossAllSites: Boolean = false,
   val error: String? = null,
 )
 
@@ -84,12 +97,31 @@ data class PlayerSession(
   val errorMessage: String? = null,
   val forceEmbedMode: Boolean = false,
   val cloudflareChallengeUrl: String? = null,
+  val isLiveTv: Boolean = false,
 )
 
-class CineBeamViewModel(application: Application) : AndroidViewModel(application) {
+class CineBeamViewModel(
+  application: Application,
+  val currentUser: FirebaseUser,
+) : AndroidViewModel(application) {
+
+  class Factory(
+    private val application: Application,
+    private val user: FirebaseUser,
+  ) : ViewModelProvider.Factory {
+    @Suppress("UNCHECKED_CAST")
+    override fun <T : ViewModel> create(modelClass: Class<T>): T {
+      return CineBeamViewModel(application, user) as T
+    }
+  }
+
+  private val uid: String = currentUser.uid
+  val isAdminUser: Boolean = AdminAccessPolicy.isVerifiedAdmin(currentUser)
+
   private val scraperService = SiteScraperService(cacheDir = File(application.cacheDir, "dootv_http_cache"))
   private val database = AppDatabase.getInstance(application)
   private val preferences = AppPreferences(application)
+  private val cloudUserRepository = CloudUserRepository(application)
   private val repository =
     CineBeamRepository(
       scraperService = scraperService,
@@ -142,6 +174,12 @@ class CineBeamViewModel(application: Application) : AndroidViewModel(application
   private val _homeState = MutableStateFlow<UiLoadState<HomeCatalog>>(UiLoadState.Loading)
   val homeState: StateFlow<UiLoadState<HomeCatalog>> = _homeState.asStateFlow()
 
+  private val _liveTvChannels = MutableStateFlow<List<ThaiTvChannel>>(ThaiDigitalTvCatalog.BUILTIN_CHANNELS)
+  val liveTvChannels: StateFlow<List<ThaiTvChannel>> = _liveTvChannels.asStateFlow()
+
+  private val _isRefreshingLiveTv = MutableStateFlow(false)
+  val isRefreshingLiveTv: StateFlow<Boolean> = _isRefreshingLiveTv.asStateFlow()
+
   private val _categoryState = MutableStateFlow(CategoryBrowseState())
   val categoryState: StateFlow<CategoryBrowseState> = _categoryState.asStateFlow()
 
@@ -172,19 +210,84 @@ class CineBeamViewModel(application: Application) : AndroidViewModel(application
   private val _cloudflareVerifyUrl = MutableStateFlow<String?>(null)
   val cloudflareVerifyUrl: StateFlow<String?> = _cloudflareVerifyUrl.asStateFlow()
 
+  private val _adminState = MutableStateFlow(AdminDashboardState())
+  val adminState: StateFlow<AdminDashboardState> = _adminState.asStateFlow()
+
+  private val autoUnlockedUrls = mutableSetOf<String>()
+  private var pendingSearchQueryAfterCf: String? = null
   private var homeJob: Job? = null
   private var categoryJob: Job? = null
   private var detailJob: Job? = null
   private var streamJob: Job? = null
   private var historyObserverJob: Job? = null
+  private var adminUsersJob: Job? = null
+  private var adminHistoryJob: Job? = null
 
   init {
     viewModelScope.launch {
       repository.ensureDefaultProfilesSeeded()
+      val localSettings = repository.settingsFlow.first()
+
+      // Register / restore this user's cloud profile and remember their last website profile across devices!
+      val cloudResult =
+        cloudUserRepository.upsertUserOnSignIn(
+          user = currentUser,
+          fallbackProfileId = localSettings.activeProfileId,
+          fallbackBaseUrl = localSettings.baseUrl,
+        )
+      val restoredProfile = cloudResult.getOrNull()
+      val initialBaseUrl =
+        if (restoredProfile != null && restoredProfile.activeBaseUrl.startsWith("http", ignoreCase = true)) {
+          repository.selectSiteProfileRaw(restoredProfile.activeProfileId, restoredProfile.activeBaseUrl)
+          restoredProfile.activeBaseUrl
+        } else {
+          localSettings.baseUrl
+        }
+      refreshHomeCatalog(customBaseUrl = initialBaseUrl, forceRefresh = false)
     }
-    refreshHomeCatalog(forceRefresh = false)
-    // Automatically check for a newer DooTV release on app startup using Secret Environment config
+
+    // Real-time cloud watch history & favorites sync for this Gmail account across all devices
+    viewModelScope.launch {
+      cloudUserRepository.observeWatchHistory(uid).collect { cloudItems ->
+        repository.replaceWatchHistoryFromCloud(cloudItems.map { it.toLocalEntity() })
+      }
+    }
+
+    // Real-time cloud custom website profiles sync
+    viewModelScope.launch {
+      cloudUserRepository.observeCustomProfiles(uid).collect { cloudProfiles ->
+        repository.replaceCustomProfilesFromCloud(cloudProfiles.map { it.toSiteProfileEntity() })
+      }
+    }
+
+    // Refresh Thai Digital TV channel backup streams in background
+    refreshLiveTvChannels()
+
+    // Strict Admin-only live analytics listener for verified kuaityo.pro@gmail.com
+    if (isAdminUser) {
+      observeAdminUsers()
+    }
+
+    // Automatic release check on startup via Secret Environment config
     checkForUpdate(silent = true)
+  }
+
+  private fun activeSiteDisplayName(): String {
+    val currentSettings = settings.value
+    return siteProfiles.value.firstOrNull { it.id == currentSettings.activeProfileId }?.name
+      ?: siteProfiles.value.firstOrNull {
+        it.baseUrl.trimEnd('/').equals(currentSettings.baseUrl.trimEnd('/'), ignoreCase = true)
+      }?.name
+      ?: "DooTV"
+  }
+
+  private fun autoTriggerCloudflareIfNeeded(challengeUrl: String?) {
+    if (challengeUrl.isNullOrBlank()) return
+    if (!challengeUrl.startsWith("http", ignoreCase = true)) return
+    val key = challengeUrl.substringBefore("?").lowercase()
+    if (autoUnlockedUrls.add(key)) {
+      _cloudflareVerifyUrl.value = challengeUrl
+    }
   }
 
   fun openCloudflareVerify(url: String) {
@@ -195,28 +298,35 @@ class CineBeamViewModel(application: Application) : AndroidViewModel(application
 
   fun dismissCloudflareVerify() {
     _cloudflareVerifyUrl.value = null
+    pendingSearchQueryAfterCf = null
   }
 
   fun onCloudflareSiteVerified() {
     _cloudflareVerifyUrl.value = null
     repository.clearScraperCaches()
+    val pendingQuery = pendingSearchQueryAfterCf
+    pendingSearchQueryAfterCf = null
     val preview = _activeDetailPreview.value
-    if (preview != null && _detailState.value is UiLoadState.Error) {
-      openMovieDetail(preview)
-    } else if (_currentTab.value == PrimaryTab.CATEGORY_VIEW && _categoryState.value.selectedCategory != null) {
-      _categoryState.value.selectedCategory?.let { openCategoryFromSide(it) }
-    } else {
-      refreshHomeCatalog(forceRefresh = true)
+    when {
+      !pendingQuery.isNullOrBlank() -> performSearch(pendingQuery)
+      preview != null && _detailState.value is UiLoadState.Error -> openMovieDetail(preview)
+      _currentTab.value == PrimaryTab.CATEGORY_VIEW && _categoryState.value.selectedCategory != null ->
+        _categoryState.value.selectedCategory?.let { openCategoryFromSide(it) }
+      else -> refreshHomeCatalog(forceRefresh = true)
     }
   }
 
   fun selectTab(tab: PrimaryTab) {
+    if (tab == PrimaryTab.ADMIN && !isAdminUser) return
     _currentTab.value = tab
   }
 
   fun selectSiteProfile(profile: SiteProfileEntity) {
     viewModelScope.launch {
+      autoUnlockedUrls.clear()
       repository.selectSiteProfile(profile)
+      // Persist this user's last selected website profile in Firestore across devices & restarts
+      cloudUserRepository.saveActiveSiteProfile(uid, profile.id, profile.baseUrl)
       _categoryState.value = CategoryBrowseState()
       _searchState.value = SearchUiState()
       _currentTab.value = PrimaryTab.HOME
@@ -228,6 +338,7 @@ class CineBeamViewModel(application: Application) : AndroidViewModel(application
     viewModelScope.launch {
       val created = repository.addCustomSiteProfile(name, rawUrl, badgeLabel)
       if (created != null) {
+        cloudUserRepository.upsertCustomProfile(uid, created)
         selectSiteProfile(created)
       }
     }
@@ -237,10 +348,81 @@ class CineBeamViewModel(application: Application) : AndroidViewModel(application
     viewModelScope.launch {
       val wasActive = settings.value.activeProfileId == profile.id
       repository.deleteCustomSiteProfile(profile.id)
+      cloudUserRepository.deleteCustomProfile(uid, profile.id)
       if (wasActive) {
         val fallback = SiteProfileEntity.DEFAULT_PROFILES.first()
         selectSiteProfile(fallback)
       }
+    }
+  }
+
+  fun refreshLiveTvChannels() {
+    viewModelScope.launch {
+      _isRefreshingLiveTv.value = true
+      runCatching { repository.fetchLiveTvChannels() }
+        .onSuccess { merged ->
+          if (merged.isNotEmpty()) {
+            _liveTvChannels.value = merged
+          }
+        }
+      _isRefreshingLiveTv.value = false
+    }
+  }
+
+  fun playLiveTvChannel(channel: ThaiTvChannel) {
+    val detail = channel.toMovieDetail()
+    val firstSource = detail.sources.firstOrNull() ?: return
+    streamJob?.cancel()
+
+    val directHeaders =
+      buildMap {
+        put("User-Agent", SiteScraperService.DESKTOP_USER_AGENT)
+        if (channel.refererUrl.isNotBlank()) {
+          put("Referer", channel.refererUrl)
+        }
+      }
+
+    _playerSession.value =
+      PlayerSession(
+        detail = detail,
+        currentSource = firstSource,
+        selectedTrack = AudioTrack.THAI_DUB,
+        resumePositionMs = 0L,
+        resolvedStream =
+          ResolvedStream(
+            streamUrl = firstSource.embedOrPageUrl,
+            isDirectMedia = true,
+            isHls = true,
+            headers = directHeaders,
+            sourceLabel = "ทีวีดิจิตอลไทย • ช่อง ${channel.number}",
+          ),
+        isResolving = false,
+        errorMessage = null,
+        isLiveTv = true,
+      )
+
+    // Record live TV watch in cloud & local history so Admin & user see it
+    viewModelScope.launch {
+      val saved =
+        repository.recordWatchProgress(
+          movieUrl = detail.url,
+          title = detail.title,
+          thumbnailUrl = channel.logoUrl,
+          backdropUrl = channel.logoUrl,
+          categoryName = "ทีวีดิจิตอลไทย",
+          quality = "LIVE TV",
+          audioTrack = AudioTrack.THAI_DUB,
+          episodeLabel = "ช่อง ${channel.number} • สด",
+          sourceUrl = firstSource.embedOrPageUrl,
+          positionMs = 0L,
+          durationMs = 0L,
+        )
+      cloudUserRepository.upsertWatchHistory(
+        uid = uid,
+        entity = saved,
+        siteName = "ทีวีดิจิตอลไทย",
+        liveTv = true,
+      )
     }
   }
 
@@ -257,11 +439,14 @@ class CineBeamViewModel(application: Application) : AndroidViewModel(application
             _homeState.value = UiLoadState.Success(catalog)
           }
           .onFailure { err ->
+            val cfUrl = (err as? CloudflareChallengeException)?.challengeUrl
             _homeState.value =
               UiLoadState.Error(
                 message = err.message ?: "ไม่สามารถดึงข้อมูลจากเว็บไซต์ได้ กรุณาลองใหม่อีกครั้ง",
-                cloudflareUrl = (err as? CloudflareChallengeException)?.challengeUrl,
+                cloudflareUrl = cfUrl,
               )
+            // Automatically launch Cloudflare unlock without requiring manual button press!
+            autoTriggerCloudflareIfNeeded(cfUrl)
           }
       }
   }
@@ -295,12 +480,14 @@ class CineBeamViewModel(application: Application) : AndroidViewModel(application
             }
           }
           .onFailure { err ->
+            val cfUrl = (err as? CloudflareChallengeException)?.challengeUrl
             _categoryState.update {
               it.copy(
                 isLoading = false,
                 error = err.message ?: "โหลดหมวดหมู่ไม่สำเร็จ",
               )
             }
+            autoTriggerCloudflareIfNeeded(cfUrl)
           }
       }
   }
@@ -346,6 +533,7 @@ class CineBeamViewModel(application: Application) : AndroidViewModel(application
         query = q,
         isSearching = true,
         hasSearched = true,
+        searchedAcrossAllSites = false,
         error = null,
         results = emptyList(),
         page = 1,
@@ -354,12 +542,82 @@ class CineBeamViewModel(application: Application) : AndroidViewModel(application
     viewModelScope.launch {
       runCatching { repository.searchMovies(q, page = 1) }
         .onSuccess { result ->
+          if (result.items.isNotEmpty()) {
+            _searchState.update {
+              it.copy(
+                results = result.items,
+                page = result.page,
+                hasNextPage = result.hasNextPage,
+                isSearching = false,
+              )
+            }
+          } else {
+            // Auto-expand across free sites if active site returned 0 matches
+            performSearchAcrossAllSites(q)
+          }
+        }
+        .onFailure { err ->
+          if (err is CloudflareChallengeException) {
+            // Seamlessly fall back to searching across verified zero-Cloudflare free movie sites!
+            val fallbackSites =
+              SiteProfileEntity.DEFAULT_PROFILES.take(5).map { it.baseUrl }
+            val crossResult = runCatching { repository.searchMoviesAcrossSites(fallbackSites, q) }.getOrNull()
+            if (crossResult != null && crossResult.items.isNotEmpty()) {
+              _searchState.update {
+                it.copy(
+                  results = crossResult.items,
+                  page = 1,
+                  hasNextPage = false,
+                  isSearching = false,
+                  searchedAcrossAllSites = true,
+                  error = null,
+                )
+              }
+            } else {
+              pendingSearchQueryAfterCf = q
+              _searchState.update {
+                it.copy(
+                  isSearching = false,
+                  error = err.message ?: "กำลังปลดล็อก Cloudflare เพื่อค้นหา…",
+                )
+              }
+              autoTriggerCloudflareIfNeeded(err.challengeUrl)
+            }
+          } else {
+            performSearchAcrossAllSites(q)
+          }
+        }
+    }
+  }
+
+  fun performSearchAcrossAllSites(overrideQuery: String? = null) {
+    val q = (overrideQuery ?: _searchState.value.query).trim()
+    if (q.isEmpty()) return
+    _searchState.update {
+      it.copy(
+        query = q,
+        isSearching = true,
+        hasSearched = true,
+        searchedAcrossAllSites = true,
+        error = null,
+        results = emptyList(),
+        page = 1,
+      )
+    }
+    viewModelScope.launch {
+      val urls =
+        (listOf(settings.value.baseUrl) + SiteProfileEntity.DEFAULT_PROFILES.take(5).map { it.baseUrl })
+          .distinct()
+      runCatching { repository.searchMoviesAcrossSites(urls, q) }
+        .onSuccess { result ->
           _searchState.update {
             it.copy(
               results = result.items,
-              page = result.page,
-              hasNextPage = result.hasNextPage,
+              page = 1,
+              hasNextPage = false,
               isSearching = false,
+              searchedAcrossAllSites = true,
+              error = null,
             )
           }
         }
@@ -367,7 +625,7 @@ class CineBeamViewModel(application: Application) : AndroidViewModel(application
           _searchState.update {
             it.copy(
               isSearching = false,
-              error = err.message ?: "ค้นหาไม่สำเร็จ",
+              error = err.message ?: "ค้นหาไม่สำเร็จ กรุณาลองใหม่อีกครั้ง",
             )
           }
         }
@@ -398,6 +656,16 @@ class CineBeamViewModel(application: Application) : AndroidViewModel(application
   }
 
   fun openMovieDetail(movie: MovieItem, autoPlayImmediately: Boolean = false) {
+    // If user tapped a Thai Digital TV item from Watch History, resume live channel directly!
+    if (movie.url.startsWith("livetv://", ignoreCase = true)) {
+      val channelId = movie.url.substringAfterLast("/")
+      val channel = _liveTvChannels.value.firstOrNull { it.id == channelId }
+      if (channel != null) {
+        playLiveTvChannel(channel)
+        return
+      }
+    }
+
     _activeDetailPreview.value = movie
     _detailState.value = UiLoadState.Loading
     historyObserverJob?.cancel()
@@ -434,16 +702,26 @@ class CineBeamViewModel(application: Application) : AndroidViewModel(application
             }
           }
           .onFailure { err ->
+            val cfUrl = (err as? CloudflareChallengeException)?.challengeUrl
             _detailState.value =
               UiLoadState.Error(
                 message = err.message ?: "ไม่สามารถดึงรายละเอียดเรื่องนี้ได้",
-                cloudflareUrl = (err as? CloudflareChallengeException)?.challengeUrl,
+                cloudflareUrl = cfUrl,
               )
+            autoTriggerCloudflareIfNeeded(cfUrl)
           }
       }
   }
 
   fun resumeFromHistory(entry: WatchHistoryEntity) {
+    if (entry.movieUrl.startsWith("livetv://", ignoreCase = true)) {
+      val channelId = entry.movieUrl.substringAfterLast("/")
+      val channel = _liveTvChannels.value.firstOrNull { it.id == channelId }
+      if (channel != null) {
+        playLiveTvChannel(channel)
+        return
+      }
+    }
     openMovieDetail(entry.toMovieItem(), autoPlayImmediately = true)
   }
 
@@ -460,15 +738,43 @@ class CineBeamViewModel(application: Application) : AndroidViewModel(application
   }
 
   fun toggleFavorite(detail: MovieDetail) {
-    viewModelScope.launch { repository.toggleFavorite(detail) }
+    viewModelScope.launch {
+      val saved = repository.toggleFavorite(detail)
+      cloudUserRepository.upsertWatchHistory(
+        uid = uid,
+        entity = saved,
+        siteName = activeSiteDisplayName(),
+        liveTv = detail.url.startsWith("livetv://"),
+      )
+    }
   }
 
   fun toggleFavoriteMovieItem(movie: MovieItem) {
-    viewModelScope.launch { repository.toggleFavoriteFromMovieItem(movie) }
+    viewModelScope.launch {
+      val saved = repository.toggleFavoriteFromMovieItem(movie)
+      cloudUserRepository.upsertWatchHistory(
+        uid = uid,
+        entity = saved,
+        siteName = activeSiteDisplayName(),
+        liveTv = movie.url.startsWith("livetv://"),
+      )
+    }
   }
 
   fun removeFavorite(movieUrl: String) {
-    viewModelScope.launch { repository.removeFavorite(movieUrl) }
+    viewModelScope.launch {
+      val updated = repository.removeFavorite(movieUrl)
+      if (updated == null) {
+        cloudUserRepository.deleteWatchHistoryItem(uid, movieUrl)
+      } else {
+        cloudUserRepository.upsertWatchHistory(
+          uid = uid,
+          entity = updated,
+          siteName = activeSiteDisplayName(),
+          liveTv = movieUrl.startsWith("livetv://"),
+        )
+      }
+    }
   }
 
   fun startPlayback(
@@ -477,7 +783,35 @@ class CineBeamViewModel(application: Application) : AndroidViewModel(application
     resumePositionMs: Long = 0L,
     forceEmbedMode: Boolean = false,
   ) {
+    val isLive = detail.url.startsWith("livetv://", ignoreCase = true)
     streamJob?.cancel()
+
+    if (isLive) {
+      val directHeaders =
+        buildMap {
+          put("User-Agent", SiteScraperService.DESKTOP_USER_AGENT)
+          if (source.refererUrl.isNotBlank()) put("Referer", source.refererUrl)
+        }
+      _playerSession.value =
+        PlayerSession(
+          detail = detail,
+          currentSource = source,
+          selectedTrack = source.audioTrack,
+          resumePositionMs = 0L,
+          resolvedStream =
+            ResolvedStream(
+              streamUrl = source.embedOrPageUrl,
+              isDirectMedia = true,
+              isHls = true,
+              headers = directHeaders,
+              sourceLabel = source.label,
+            ),
+          isResolving = false,
+          isLiveTv = true,
+        )
+      return
+    }
+
     _playerSession.value =
       PlayerSession(
         detail = detail,
@@ -488,21 +822,29 @@ class CineBeamViewModel(application: Application) : AndroidViewModel(application
         isResolving = true,
         errorMessage = null,
         forceEmbedMode = forceEmbedMode,
+        isLiveTv = false,
       )
 
     viewModelScope.launch {
-      repository.recordWatchProgress(
-        movieUrl = detail.url,
-        title = detail.title,
-        thumbnailUrl = detail.thumbnailUrl,
-        backdropUrl = detail.backdropUrl,
-        categoryName = detail.genres.firstOrNull().orEmpty(),
-        quality = detail.quality,
-        audioTrack = source.audioTrack,
-        episodeLabel = source.episodeLabel,
-        sourceUrl = source.embedOrPageUrl,
-        positionMs = resumePositionMs,
-        durationMs = _activeHistoryForDetail.value?.durationMs ?: 0L,
+      val saved =
+        repository.recordWatchProgress(
+          movieUrl = detail.url,
+          title = detail.title,
+          thumbnailUrl = detail.thumbnailUrl,
+          backdropUrl = detail.backdropUrl,
+          categoryName = detail.genres.firstOrNull().orEmpty(),
+          quality = detail.quality,
+          audioTrack = source.audioTrack,
+          episodeLabel = source.episodeLabel,
+          sourceUrl = source.embedOrPageUrl,
+          positionMs = resumePositionMs,
+          durationMs = _activeHistoryForDetail.value?.durationMs ?: 0L,
+        )
+      cloudUserRepository.upsertWatchHistory(
+        uid = uid,
+        entity = saved,
+        siteName = activeSiteDisplayName(),
+        liveTv = false,
       )
     }
 
@@ -513,7 +855,6 @@ class CineBeamViewModel(application: Application) : AndroidViewModel(application
           if (primaryResolved.isDirectMedia || forceEmbedMode) {
             Pair(source, primaryResolved)
           } else {
-            // Probe up to 3 backup servers concurrently so playback fails over rapidly without waiting sequentially
             val backupCandidates =
               detail.sources
                 .filter {
@@ -566,7 +907,6 @@ class CineBeamViewModel(application: Application) : AndroidViewModel(application
   }
 
   fun onSnifferCapturedStream(streamUrl: String, headers: Map<String, String>) {
-    val current = _playerSession.value ?: return
     _playerSession.update { session ->
       session?.copy(
         resolvedStream =
@@ -594,10 +934,6 @@ class CineBeamViewModel(application: Application) : AndroidViewModel(application
       resumePositionMs = session.resumePositionMs,
       forceEmbedMode = false,
     )
-  }
-
-  fun switchPlayerEmbedMode(enableEmbed: Boolean) {
-    _playerSession.update { it?.copy(forceEmbedMode = enableEmbed, errorMessage = null) }
   }
 
   fun switchPlayerAudioTrack(track: AudioTrack) {
@@ -628,18 +964,25 @@ class CineBeamViewModel(application: Application) : AndroidViewModel(application
     val session = _playerSession.value ?: return
     _playerSession.update { it?.copy(resumePositionMs = positionMs) }
     viewModelScope.launch {
-      repository.recordWatchProgress(
-        movieUrl = session.detail.url,
-        title = session.detail.title,
-        thumbnailUrl = session.detail.thumbnailUrl,
-        backdropUrl = session.detail.backdropUrl,
-        categoryName = session.detail.genres.firstOrNull().orEmpty(),
-        quality = session.detail.quality,
-        audioTrack = session.currentSource.audioTrack,
-        episodeLabel = session.currentSource.episodeLabel,
-        sourceUrl = session.currentSource.embedOrPageUrl,
-        positionMs = positionMs,
-        durationMs = durationMs,
+      val saved =
+        repository.recordWatchProgress(
+          movieUrl = session.detail.url,
+          title = session.detail.title,
+          thumbnailUrl = session.detail.thumbnailUrl,
+          backdropUrl = session.detail.backdropUrl,
+          categoryName = session.detail.genres.firstOrNull().orEmpty(),
+          quality = session.detail.quality,
+          audioTrack = session.currentSource.audioTrack,
+          episodeLabel = session.currentSource.episodeLabel,
+          sourceUrl = session.currentSource.embedOrPageUrl,
+          positionMs = positionMs,
+          durationMs = durationMs,
+        )
+      cloudUserRepository.upsertWatchHistory(
+        uid = uid,
+        entity = saved,
+        siteName = if (session.isLiveTv) "ทีวีดิจิตอลไทย" else activeSiteDisplayName(),
+        liveTv = session.isLiveTv,
       )
     }
   }
@@ -653,11 +996,17 @@ class CineBeamViewModel(application: Application) : AndroidViewModel(application
   }
 
   fun removeHistoryItem(movieUrl: String) {
-    viewModelScope.launch { repository.removeHistoryItem(movieUrl) }
+    viewModelScope.launch {
+      repository.removeHistoryItem(movieUrl)
+      cloudUserRepository.deleteWatchHistoryItem(uid, movieUrl)
+    }
   }
 
   fun clearAllHistory() {
-    viewModelScope.launch { repository.clearAllHistory() }
+    viewModelScope.launch {
+      repository.clearAllHistory()
+      cloudUserRepository.clearWatchHistory(uid)
+    }
   }
 
   fun saveSettings(
@@ -667,6 +1016,7 @@ class CineBeamViewModel(application: Application) : AndroidViewModel(application
   ) {
     viewModelScope.launch {
       repository.saveSettings(preferredAudio, adBlockEnabled, preferredPlayer)
+      cloudUserRepository.saveUserPreferences(uid, preferredAudio.name, adBlockEnabled)
     }
   }
 
@@ -687,6 +1037,81 @@ class CineBeamViewModel(application: Application) : AndroidViewModel(application
 
   fun dismissStartupUpdatePopup() {
     _startupUpdatePopup.value = null
+  }
+
+  // =========================================================================
+  // Admin Analytics Actions (Strictly for verified kuaityo.pro@gmail.com ONLY)
+  // =========================================================================
+
+  fun observeAdminUsers() {
+    if (!isAdminUser) return
+    adminUsersJob?.cancel()
+    _adminState.update { it.copy(isLoadingUsers = true, errorMessage = null) }
+    adminUsersJob =
+      viewModelScope.launch {
+        cloudUserRepository.observeAllUsersForAdmin().collect { result ->
+          result
+            .onSuccess { users ->
+              _adminState.update { current ->
+                current.copy(
+                  isLoadingUsers = false,
+                  users = users,
+                  errorMessage = null,
+                )
+              }
+            }
+            .onFailure { err ->
+              _adminState.update {
+                it.copy(
+                  isLoadingUsers = false,
+                  errorMessage = err.message ?: "ไม่สามารถดึงรายชื่อผู้ใช้งานได้",
+                )
+              }
+            }
+        }
+      }
+  }
+
+  fun selectAdminUser(targetUser: CloudUserProfile) {
+    if (!isAdminUser) return
+    val targetUid = targetUser.userId.ifBlank { targetUser.id }
+    adminHistoryJob?.cancel()
+    _adminState.update {
+      it.copy(
+        selectedUser = targetUser,
+        isLoadingUserHistory = true,
+        selectedUserHistory = emptyList(),
+        errorMessage = null,
+      )
+    }
+    adminHistoryJob =
+      viewModelScope.launch {
+        cloudUserRepository
+          .fetchUserWatchHistoryForAdmin(targetUid)
+          .onSuccess { items ->
+            _adminState.update {
+              it.copy(
+                isLoadingUserHistory = false,
+                selectedUserHistory = items,
+              )
+            }
+          }
+          .onFailure { err ->
+            _adminState.update {
+              it.copy(
+                isLoadingUserHistory = false,
+                errorMessage = err.message ?: "ไม่สามารถดึงประวัติการรับชมของผู้ใช้นี้ได้",
+              )
+            }
+          }
+      }
+  }
+
+  fun clearAdminSelectedUser() {
+    adminHistoryJob?.cancel()
+    _adminState.update {
+      it.copy(selectedUser = null, isLoadingUserHistory = false, selectedUserHistory = emptyList())
+    }
   }
 
   private fun pickBestSource(

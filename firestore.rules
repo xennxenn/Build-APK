@@ -1,0 +1,224 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // =========================================================================
+    // Helper Functions
+    // =========================================================================
+
+    function isAuthenticated() {
+      return request.auth != null && request.auth.uid != null;
+    }
+
+    function isOwner(userId) {
+      return isAuthenticated() && request.auth.uid == userId;
+    }
+
+    // Strictly restricted admin role: verified email kuaityo.pro@gmail.com ONLY.
+    function isAdmin() {
+      return isAuthenticated()
+        && request.auth.token.email == 'kuaityo.pro@gmail.com'
+        && request.auth.token.email_verified == true;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_-]+$');
+    }
+
+    function isValidString(val, minLen, maxLen) {
+      return val is string && val.size() >= minLen && val.size() <= maxLen;
+    }
+
+    function isOptionalString(data, field, maxLen) {
+      return !(field in data) || (data[field] is string && data[field].size() <= maxLen);
+    }
+
+    function isValidHttpOrEmptyUrl(val, maxLen) {
+      return val is string
+        && val.size() <= maxLen
+        && (val.size() == 0 || val.matches('^https?://.*'));
+    }
+
+    function isValidTimestamp(ts) {
+      return ts is timestamp && ts <= request.time;
+    }
+
+    // =========================================================================
+    // Domain Validators
+    // =========================================================================
+
+    function isValidUserProfile(userId, data) {
+      return data.keys().hasAll([
+          'userId',
+          'email',
+          'displayName',
+          'activeProfileId',
+          'activeBaseUrl',
+          'lastDeviceName',
+          'createdAt',
+          'updatedAt',
+          'lastLoginAt'
+        ])
+        && data.keys().hasOnly([
+          'userId',
+          'email',
+          'displayName',
+          'photoUrl',
+          'activeProfileId',
+          'activeBaseUrl',
+          'preferredAudioTrack',
+          'adBlockEnabled',
+          'lastDeviceName',
+          'createdAt',
+          'updatedAt',
+          'lastLoginAt'
+        ])
+        && data.userId == userId
+        && data.userId == request.auth.uid
+        && isValidString(data.email, 3, 254)
+        && (!( 'email' in request.auth.token ) || data.email == request.auth.token.email)
+        && isValidString(data.displayName, 1, 120)
+        && (!('photoUrl' in data) || isValidHttpOrEmptyUrl(data.photoUrl, 1024))
+        && isValidString(data.activeProfileId, 1, 120)
+        && isValidString(data.activeBaseUrl, 8, 500)
+        && data.activeBaseUrl.matches('^https?://.*')
+        && isOptionalString(data, 'preferredAudioTrack', 32)
+        && (!('adBlockEnabled' in data) || data.adBlockEnabled is bool)
+        && isValidString(data.lastDeviceName, 1, 120)
+        && isValidTimestamp(data.createdAt)
+        && isValidTimestamp(data.updatedAt)
+        && isValidTimestamp(data.lastLoginAt);
+    }
+
+    function isValidWatchHistory(userId, data) {
+      return data.keys().hasAll([
+          'userId',
+          'movieUrl',
+          'title',
+          'audioTrack',
+          'positionMs',
+          'durationMs',
+          'favorite',
+          'watchedAt',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'userId',
+          'movieUrl',
+          'title',
+          'thumbnailUrl',
+          'backdropUrl',
+          'categoryName',
+          'quality',
+          'audioTrack',
+          'episodeLabel',
+          'sourceUrl',
+          'positionMs',
+          'durationMs',
+          'favorite',
+          'liveTv',
+          'siteName',
+          'watchedAt',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.userId == userId
+        && data.userId == request.auth.uid
+        && isValidString(data.movieUrl, 1, 1000)
+        && isValidString(data.title, 1, 300)
+        && (!('thumbnailUrl' in data) || isValidHttpOrEmptyUrl(data.thumbnailUrl, 1000))
+        && (!('backdropUrl' in data) || isValidHttpOrEmptyUrl(data.backdropUrl, 1000))
+        && isOptionalString(data, 'categoryName', 120)
+        && isOptionalString(data, 'quality', 64)
+        && isValidString(data.audioTrack, 1, 32)
+        && isOptionalString(data, 'episodeLabel', 120)
+        && (!('sourceUrl' in data) || isValidHttpOrEmptyUrl(data.sourceUrl, 1000))
+        && data.positionMs is int && data.positionMs >= 0 && data.positionMs <= 86400000
+        && data.durationMs is int && data.durationMs >= 0 && data.durationMs <= 86400000
+        && data.favorite is bool
+        && (!('liveTv' in data) || data.liveTv is bool)
+        && isOptionalString(data, 'siteName', 120)
+        && isValidTimestamp(data.watchedAt)
+        && isValidTimestamp(data.createdAt)
+        && isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidCustomProfile(userId, data) {
+      return data.keys().hasAll([
+          'userId',
+          'name',
+          'baseUrl',
+          'sortOrder',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'userId',
+          'name',
+          'baseUrl',
+          'badgeLabel',
+          'sortOrder',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.userId == userId
+        && data.userId == request.auth.uid
+        && isValidString(data.name, 1, 80)
+        && isValidString(data.baseUrl, 8, 500)
+        && data.baseUrl.matches('^https?://.*')
+        && isOptionalString(data, 'badgeLabel', 80)
+        && data.sortOrder is int && data.sortOrder >= 0 && data.sortOrder <= 10000
+        && isValidTimestamp(data.createdAt)
+        && isValidTimestamp(data.updatedAt);
+    }
+
+    // =========================================================================
+    // Collection Rules
+    // =========================================================================
+
+    match /users/{userId} {
+      allow get: if isOwner(userId) || isAdmin();
+      allow list: if isAdmin();
+      allow create: if isOwner(userId)
+        && isValidUserProfile(userId, request.resource.data);
+      allow update: if isOwner(userId)
+        && isValidUserProfile(userId, request.resource.data)
+        && request.resource.data.userId == resource.data.userId
+        && request.resource.data.createdAt == resource.data.createdAt;
+      allow delete: if isOwner(userId);
+
+      match /watchHistory/{historyId} {
+        allow get, list: if isOwner(userId) || isAdmin();
+        allow create: if isOwner(userId)
+          && isValidId(historyId)
+          && isValidWatchHistory(userId, request.resource.data);
+        allow update: if isOwner(userId)
+          && isValidId(historyId)
+          && isValidWatchHistory(userId, request.resource.data)
+          && request.resource.data.userId == resource.data.userId
+          && request.resource.data.createdAt == resource.data.createdAt;
+        allow delete: if isOwner(userId);
+      }
+
+      match /customProfiles/{profileId} {
+        allow get, list: if isOwner(userId) || isAdmin();
+        allow create: if isOwner(userId)
+          && isValidId(profileId)
+          && isValidCustomProfile(userId, request.resource.data);
+        allow update: if isOwner(userId)
+          && isValidId(profileId)
+          && isValidCustomProfile(userId, request.resource.data)
+          && request.resource.data.userId == resource.data.userId
+          && request.resource.data.createdAt == resource.data.createdAt;
+        allow delete: if isOwner(userId);
+      }
+    }
+
+    // Default deny for everything else
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

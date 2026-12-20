@@ -306,7 +306,8 @@ class SiteScraperService(cacheDir: File? = null) {
     withContext(Dispatchers.IO) {
       val baseUrl = SafeUrlValidator.normalizeBaseUrl(rawBaseUrl)
       val siteRoot = extractSiteRoot(baseUrl)
-      val encoded = URLEncoder.encode(query.trim(), "UTF-8")
+      val trimmedQuery = query.trim()
+      val encoded = URLEncoder.encode(trimmedQuery, "UTF-8")
       val searchUrl =
         if (page <= 1) {
           "${siteRoot}?s=$encoded"
@@ -315,13 +316,60 @@ class SiteScraperService(cacheDir: File? = null) {
         }
       val html = fetchHtml(searchUrl, referer = siteRoot)
       val doc = Jsoup.parse(html, searchUrl)
-      val items = extractMoviesFromContainer(doc.body(), searchUrl, "ผลการค้นหา")
-      val hasNext = detectHasNextPage(doc, page)
+      var items = extractMoviesFromContainer(doc.body(), searchUrl, "ผลการค้นหา")
+      var hasNext = detectHasNextPage(doc, page)
+
+      // Some Thai movie WordPress themes use /search/<query>/ instead of /?s=<query>
+      if (items.isEmpty() && page <= 1) {
+        val altEncoded = URLEncoder.encode(trimmedQuery, "UTF-8").replace("+", "%20")
+        val altUrl = "${siteRoot}search/$altEncoded/"
+        runCatching {
+          val altHtml = fetchHtml(altUrl, referer = siteRoot)
+          val altDoc = Jsoup.parse(altHtml, altUrl)
+          val altItems = extractMoviesFromContainer(altDoc.body(), altUrl, "ผลการค้นหา")
+          if (altItems.isNotEmpty()) {
+            items = altItems
+            hasNext = detectHasNextPage(altDoc, page)
+          }
+        }
+      }
+
       CategoryPageResult(
-        categoryName = query.trim(),
+        categoryName = trimmedQuery,
         page = page,
         items = items,
         hasNextPage = hasNext && items.isNotEmpty(),
+      )
+    }
+
+  /**
+   * Searches multiple free movie websites concurrently so users can always find movies
+   * even if one site temporarily blocks search or has no matches.
+   */
+  suspend fun searchAcrossSites(
+    siteUrls: List<String>,
+    query: String,
+  ): CategoryPageResult =
+    withContext(Dispatchers.IO) {
+      val trimmedQuery = query.trim()
+      val targets = siteUrls.distinct().take(5)
+      val combined =
+        supervisorScope {
+          targets
+            .map { url ->
+              async {
+                runCatching { searchSite(url, trimmedQuery, page = 1).items }.getOrDefault(emptyList())
+              }
+            }
+            .awaitAll()
+            .flatten()
+            .distinctBy { it.url }
+        }
+      CategoryPageResult(
+        categoryName = trimmedQuery,
+        page = 1,
+        items = combined,
+        hasNextPage = false,
       )
     }
 
@@ -920,12 +968,21 @@ class SiteScraperService(cacheDir: File? = null) {
 
   private fun isCloudflareChallengeBody(body: String): Boolean {
     val sample = body.take(8_000).lowercase()
-    return sample.contains("just a moment...") &&
-      (sample.contains("cloudflare") ||
+    val hasChallengeTitle =
+      sample.contains("<title>just a moment") ||
+        sample.contains("<title>attention required") ||
+        sample.contains("checking your browser before accessing")
+    val hasCfMarker =
+      sample.contains("cloudflare") ||
         sample.contains("cf-browser-verification") ||
         sample.contains("challenge-platform") ||
         sample.contains("_cf_chl_opt") ||
-        sample.contains("turnstile"))
+        sample.contains("turnstile")
+    // Never falsely reject a real full webpage that happens to embed a Cloudflare beacon/script
+    val looksLikeFullContentPage =
+      body.length > 25_000 &&
+        (sample.contains("<article") || sample.contains("wp-content") || sample.contains("og:title"))
+    return hasChallengeTitle && hasCfMarker && !looksLikeFullContentPage
   }
 
   private fun detectServerErrorMessage(body: String, httpCode: Int): String? {

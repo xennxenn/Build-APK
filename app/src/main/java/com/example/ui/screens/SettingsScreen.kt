@@ -71,6 +71,17 @@ import com.example.ui.theme.ProjectorGold
 import com.example.ui.theme.SapphireAccent
 import com.example.ui.theme.TheaterSnow
 
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.material.icons.automirrored.rounded.Logout
+import androidx.compose.material.icons.rounded.AccountCircle
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.layout.ContentScale
+import coil.compose.AsyncImage
+import com.example.ui.theme.ObsidianVoid
+import com.example.ui.theme.TheaterSilver
+
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun SettingsScreen(
@@ -78,9 +89,14 @@ fun SettingsScreen(
   activeProfile: SiteProfileEntity?,
   updateCheckState: AppUpdateCheckResult,
   isWideLayout: Boolean,
+  currentUserName: String,
+  currentUserEmail: String,
+  currentUserPhotoUrl: String,
+  isAdminUser: Boolean,
   onSaveSettings: (AudioTrack, Boolean, ExternalPlayerPreference) -> Unit,
   onCheckUpdate: () -> Unit,
   onOpenProfiles: () -> Unit,
+  onSignOut: () -> Unit,
   modifier: Modifier = Modifier,
 ) {
   val context = LocalContext.current
@@ -101,6 +117,81 @@ fun SettingsScreen(
         style = MaterialTheme.typography.headlineLarge,
         color = TheaterSnow,
       )
+    }
+
+    // Signed-in Gmail Account Profile Card
+    item {
+      SettingsCard(modifier = Modifier.widthIn(max = 780.dp)) {
+        Row(
+          modifier = Modifier.fillMaxWidth(),
+          horizontalArrangement = Arrangement.SpaceBetween,
+          verticalAlignment = Alignment.CenterVertically,
+        ) {
+          Row(
+            modifier = Modifier.weight(1f),
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+          ) {
+            if (currentUserPhotoUrl.startsWith("http", ignoreCase = true)) {
+              AsyncImage(
+                model = currentUserPhotoUrl,
+                contentDescription = currentUserName,
+                contentScale = ContentScale.Crop,
+                modifier = Modifier.size(48.dp).clip(CircleShape),
+              )
+            } else {
+              Box(
+                modifier = Modifier.size(48.dp).clip(CircleShape).background(ObsidianVoid),
+                contentAlignment = Alignment.Center,
+              ) {
+                Icon(
+                  imageVector = Icons.Rounded.AccountCircle,
+                  contentDescription = null,
+                  tint = ProjectorGold,
+                  modifier = Modifier.size(32.dp),
+                )
+              }
+            }
+            Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+              Row(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+              ) {
+                Text(
+                  text = currentUserName.ifBlank { "ผู้ใช้งาน DooTV" },
+                  style = MaterialTheme.typography.titleMedium,
+                  color = TheaterSnow,
+                  fontWeight = FontWeight.Bold,
+                )
+                if (isAdminUser) {
+                  CinemaBadge(
+                    text = "ADMIN",
+                    containerColor = ProjectorGold,
+                    contentColor = ObsidianVoid,
+                  )
+                }
+              }
+              Text(
+                text = currentUserEmail,
+                style = MaterialTheme.typography.bodySmall,
+                color = TheaterSilver,
+              )
+              Text(
+                text = "ซิงก์ประวัติการรับชมและโปรไฟล์เว็บไซต์ล่าสุดอัตโนมัติทุกเครื่อง",
+                style = MaterialTheme.typography.labelSmall,
+                color = EmeraldLive,
+              )
+            }
+          }
+          CinemaActionButton(
+            text = "ออกจากระบบ",
+            icon = Icons.AutoMirrored.Rounded.Logout,
+            primary = false,
+            onClick = onSignOut,
+            modifier = Modifier.testTag("settings_sign_out_button"),
+          )
+        }
+      }
     }
 
     // Active Site Profile Summary

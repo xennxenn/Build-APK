@@ -25,4 +25,7 @@ interface SiteProfileDao {
 
   @Query("DELETE FROM site_profiles WHERE id = :id AND isBuiltIn = 0")
   suspend fun deleteCustomProfile(id: String)
+
+  @Query("DELETE FROM site_profiles WHERE isBuiltIn = 0")
+  suspend fun deleteAllCustomProfiles()
 }

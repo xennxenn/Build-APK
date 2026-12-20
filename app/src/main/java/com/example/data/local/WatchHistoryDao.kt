@@ -26,8 +26,14 @@ interface WatchHistoryDao {
   @Insert(onConflict = OnConflictStrategy.REPLACE)
   suspend fun upsert(entity: WatchHistoryEntity)
 
+  @Insert(onConflict = OnConflictStrategy.REPLACE)
+  suspend fun upsertAll(entities: List<WatchHistoryEntity>)
+
   @Query("DELETE FROM watch_history WHERE movieUrl = :movieUrl")
   suspend fun deleteByUrl(movieUrl: String)
+
+  @Query("DELETE FROM watch_history")
+  suspend fun deleteAll()
 
   @Query("DELETE FROM watch_history WHERE isFavorite = 0")
   suspend fun clearNonFavoriteHistory()

@@ -12,6 +12,8 @@ import com.example.data.model.HomeCatalog
 import com.example.data.model.MovieDetail
 import com.example.data.model.MovieItem
 import com.example.data.model.ResolvedStream
+import com.example.data.model.ThaiDigitalTvCatalog
+import com.example.data.model.ThaiTvChannel
 import com.example.data.model.VideoServerSource
 import com.example.data.network.AppUpdateCheckResult
 import com.example.data.network.AppUpdateChecker
@@ -39,7 +41,6 @@ class CineBeamRepository(
   val siteProfilesFlow: Flow<List<SiteProfileEntity>> = siteProfileDao.observeProfiles()
 
   suspend fun ensureDefaultProfilesSeeded() {
-    // Keep built-in site profiles synced with latest recommended order/badges without touching custom ones
     siteProfileDao.upsertAll(SiteProfileEntity.DEFAULT_PROFILES)
   }
 
@@ -47,7 +48,17 @@ class CineBeamRepository(
     preferences.selectActiveProfile(profile.id, profile.baseUrl)
   }
 
-  suspend fun addCustomSiteProfile(name: String, rawUrl: String, badgeLabel: String = "กำหนดเอง"): SiteProfileEntity? {
+  suspend fun selectSiteProfileRaw(profileId: String, baseUrl: String) {
+    if (profileId.isNotBlank() && SafeUrlValidator.isSafeExternalUrl(baseUrl)) {
+      preferences.selectActiveProfile(profileId, baseUrl)
+    }
+  }
+
+  suspend fun addCustomSiteProfile(
+    name: String,
+    rawUrl: String,
+    badgeLabel: String = "กำหนดเอง",
+  ): SiteProfileEntity? {
     val cleanName = name.trim()
     val cleanUrl = SafeUrlValidator.normalizeBaseUrl(rawUrl)
     if (cleanName.isBlank() || !SafeUrlValidator.isSafeExternalUrl(cleanUrl)) return null
@@ -66,6 +77,20 @@ class CineBeamRepository(
 
   suspend fun deleteCustomSiteProfile(profileId: String) {
     siteProfileDao.deleteCustomProfile(profileId)
+  }
+
+  suspend fun replaceCustomProfilesFromCloud(cloudProfiles: List<SiteProfileEntity>) {
+    siteProfileDao.deleteAllCustomProfiles()
+    if (cloudProfiles.isNotEmpty()) {
+      siteProfileDao.upsertAll(cloudProfiles)
+    }
+  }
+
+  suspend fun replaceWatchHistoryFromCloud(cloudHistory: List<WatchHistoryEntity>) {
+    watchHistoryDao.deleteAll()
+    if (cloudHistory.isNotEmpty()) {
+      watchHistoryDao.upsertAll(cloudHistory)
+    }
   }
 
   fun observeHistoryItem(movieUrl: String): Flow<WatchHistoryEntity?> =
@@ -91,6 +116,14 @@ class CineBeamRepository(
     return scraperService.searchSite(baseUrl, query, page)
   }
 
+  suspend fun searchMoviesAcrossSites(siteUrls: List<String>, query: String): CategoryPageResult {
+    return scraperService.searchAcrossSites(siteUrls, query)
+  }
+
+  suspend fun fetchLiveTvChannels(): List<ThaiTvChannel> {
+    return ThaiDigitalTvCatalog.fetchMergedLiveChannels(scraperService.okHttpClient)
+  }
+
   suspend fun fetchMovieDetail(movieUrl: String, fallbackItem: MovieItem? = null): MovieDetail =
     scraperService.fetchMovieDetail(movieUrl, fallbackItem)
 
@@ -109,9 +142,9 @@ class CineBeamRepository(
     sourceUrl: String,
     positionMs: Long,
     durationMs: Long,
-  ) {
+  ): WatchHistoryEntity {
     val existing = watchHistoryDao.getByUrl(movieUrl)
-    watchHistoryDao.upsert(
+    val entity =
       WatchHistoryEntity(
         movieUrl = movieUrl,
         title = title,
@@ -127,13 +160,14 @@ class CineBeamRepository(
         lastWatchedAt = System.currentTimeMillis(),
         isFavorite = existing?.isFavorite ?: false,
       )
-    )
+    watchHistoryDao.upsert(entity)
+    return entity
   }
 
-  suspend fun toggleFavorite(detail: MovieDetail): Boolean {
+  suspend fun toggleFavorite(detail: MovieDetail): WatchHistoryEntity {
     val existing = watchHistoryDao.getByUrl(detail.url)
     val newFav = !(existing?.isFavorite ?: false)
-    watchHistoryDao.upsert(
+    val entity =
       WatchHistoryEntity(
         movieUrl = detail.url,
         title = detail.title,
@@ -149,14 +183,14 @@ class CineBeamRepository(
         lastWatchedAt = existing?.lastWatchedAt ?: System.currentTimeMillis(),
         isFavorite = newFav,
       )
-    )
-    return newFav
+    watchHistoryDao.upsert(entity)
+    return entity
   }
 
-  suspend fun toggleFavoriteFromMovieItem(movie: MovieItem): Boolean {
+  suspend fun toggleFavoriteFromMovieItem(movie: MovieItem): WatchHistoryEntity {
     val existing = watchHistoryDao.getByUrl(movie.url)
     val newFav = !(existing?.isFavorite ?: false)
-    watchHistoryDao.upsert(
+    val entity =
       WatchHistoryEntity(
         movieUrl = movie.url,
         title = movie.title,
@@ -169,19 +203,22 @@ class CineBeamRepository(
         sourceUrl = existing?.sourceUrl.orEmpty(),
         positionMs = existing?.positionMs ?: 0L,
         durationMs = existing?.durationMs ?: 0L,
-        lastWatchedAt = existing?.lastWatchedAt ?: 0L,
+        lastWatchedAt = existing?.lastWatchedAt ?: System.currentTimeMillis(),
         isFavorite = newFav,
       )
-    )
-    return newFav
+    watchHistoryDao.upsert(entity)
+    return entity
   }
 
-  suspend fun removeFavorite(movieUrl: String) {
-    val existing = watchHistoryDao.getByUrl(movieUrl) ?: return
-    if (existing.positionMs <= 0L && existing.lastWatchedAt <= 0L) {
+  suspend fun removeFavorite(movieUrl: String): WatchHistoryEntity? {
+    val existing = watchHistoryDao.getByUrl(movieUrl) ?: return null
+    return if (existing.positionMs <= 0L && existing.lastWatchedAt <= 0L) {
       watchHistoryDao.deleteByUrl(movieUrl)
+      null
     } else {
-      watchHistoryDao.upsert(existing.copy(isFavorite = false))
+      val updated = existing.copy(isFavorite = false)
+      watchHistoryDao.upsert(updated)
+      updated
     }
   }
 

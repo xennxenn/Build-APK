@@ -3,12 +3,14 @@
 
     <!-- Navigation -->
     <string name="nav_home">หน้าหลัก</string>
+    <string name="nav_live_tv">ทีวีดิจิตอล</string>
     <string name="nav_categories">หมวดหมู่</string>
     <string name="nav_search">ค้นหา</string>
     <string name="nav_favorites">ถูกใจ</string>
     <string name="nav_history">ประวัติรับชม</string>
     <string name="nav_profiles">โปรไฟล์เว็บ</string>
     <string name="nav_settings">ตั้งค่า</string>
+    <string name="nav_admin">แอดมิน</string>
 
     <!-- Home & Browse -->
     <string name="hero_play_now">เล่นเลย</string>

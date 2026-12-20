@@ -1,0 +1,101 @@
+{
+  "databaseId": "ai-studio-android-cinebeam-8d0e109a-30a2-4e16-a1a7-6eda674ab7d8",
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Authenticated user profile storing Google account info, last selected website profile, and device metadata.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "description": "Firebase Auth UID (matches document ID)." },
+        "email": { "type": "string", "description": "User Gmail address." },
+        "displayName": { "type": "string", "description": "User display name." },
+        "photoUrl": { "type": "string", "description": "Optional Google profile avatar URL." },
+        "activeProfileId": { "type": "string", "description": "Last selected website profile ID." },
+        "activeBaseUrl": { "type": "string", "description": "Last selected website base URL." },
+        "preferredAudioTrack": { "type": "string", "description": "Preferred audio track enum name." },
+        "adBlockEnabled": { "type": "boolean", "description": "Whether built-in ad blocker is enabled." },
+        "lastDeviceName": { "type": "string", "description": "Last signed-in Android device model." },
+        "createdAt": { "type": "string", "format": "date-time", "description": "First sign-in server timestamp (immutable)." },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Last profile update server timestamp." },
+        "lastLoginAt": { "type": "string", "format": "date-time", "description": "Last login/active server timestamp." }
+      },
+      "required": [
+        "userId",
+        "email",
+        "displayName",
+        "activeProfileId",
+        "activeBaseUrl",
+        "lastDeviceName",
+        "createdAt",
+        "updatedAt",
+        "lastLoginAt"
+      ]
+    },
+    "WatchHistoryRecord": {
+      "title": "WatchHistoryRecord",
+      "description": "Synced watch progress, resume timestamp, and favorite marker for a movie, series, or live TV channel.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "description": "Owner Firebase Auth UID." },
+        "movieUrl": { "type": "string", "description": "Canonical movie, series, or channel URL." },
+        "title": { "type": "string", "description": "Display title." },
+        "thumbnailUrl": { "type": "string", "description": "Poster or channel logo URL." },
+        "backdropUrl": { "type": "string", "description": "Optional backdrop image URL." },
+        "categoryName": { "type": "string", "description": "Genre or category label." },
+        "quality": { "type": "string", "description": "Video quality label (e.g. HD, 4K, LIVE)." },
+        "audioTrack": { "type": "string", "description": "AudioTrack enum name." },
+        "episodeLabel": { "type": "string", "description": "Current episode label." },
+        "sourceUrl": { "type": "string", "description": "Last played stream/server URL." },
+        "positionMs": { "type": "integer", "description": "Last playback position in milliseconds." },
+        "durationMs": { "type": "integer", "description": "Total duration in milliseconds." },
+        "favorite": { "type": "boolean", "description": "Whether item is saved to favorites." },
+        "liveTv": { "type": "boolean", "description": "Whether item is a Thai Digital TV live channel." },
+        "siteName": { "type": "string", "description": "Source website name or Digital TV label." },
+        "watchedAt": { "type": "string", "format": "date-time", "description": "Last watched server timestamp." },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Creation server timestamp (immutable)." },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Last update server timestamp." }
+      },
+      "required": [
+        "userId",
+        "movieUrl",
+        "title",
+        "audioTrack",
+        "positionMs",
+        "durationMs",
+        "favorite",
+        "watchedAt",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "CustomSiteProfileRecord": {
+      "title": "CustomSiteProfileRecord",
+      "description": "User-added custom streaming website profile synced across devices.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "description": "Owner Firebase Auth UID." },
+        "name": { "type": "string", "description": "Profile display name." },
+        "baseUrl": { "type": "string", "description": "Website root URL." },
+        "badgeLabel": { "type": "string", "description": "Short descriptive badge." },
+        "sortOrder": { "type": "integer", "description": "Display sort order." },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Creation server timestamp (immutable)." },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Last update server timestamp." }
+      },
+      "required": ["userId", "name", "baseUrl", "sortOrder", "createdAt", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Per-user profile document. Owner has read/write; verified admin kuaityo.pro@gmail.com has read/list access."
+    },
+    "/users/{userId}/watchHistory/{historyId}": {
+      "schema": { "$ref": "#/entities/WatchHistoryRecord" },
+      "description": "User watch history and favorites subcollection. Owner has full CRUD; verified admin kuaityo.pro@gmail.com has read/list access."
+    },
+    "/users/{userId}/customProfiles/{profileId}": {
+      "schema": { "$ref": "#/entities/CustomSiteProfileRecord" },
+      "description": "User custom website profiles subcollection. Owner has full CRUD; verified admin kuaityo.pro@gmail.com has read/list access."
+    }
+  }
+}

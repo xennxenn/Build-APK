@@ -83,6 +83,11 @@ fun CategoriesScreen(
     mutableIntStateOf(0)
   }
 
+  // Always start from the very top whenever the user selects a new category from the side panel
+  LaunchedEffect(state.selectedCategory?.url) {
+    gridState.scrollToItem(0)
+  }
+
   // After Load More appends new movies, keep user anchored cleanly on the last movie before load
   // so D-Pad focus NEVER jumps back to the side panel.
   LaunchedEffect(filteredItems.size, state.isLoadingMore) {
