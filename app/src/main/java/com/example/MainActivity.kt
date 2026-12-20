@@ -39,7 +39,6 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.outlined.AdminPanelSettings
 import androidx.compose.material.icons.outlined.FavoriteBorder
 import androidx.compose.material.icons.outlined.History
 import androidx.compose.material.icons.outlined.Home
@@ -47,7 +46,6 @@ import androidx.compose.material.icons.outlined.Language
 import androidx.compose.material.icons.outlined.LiveTv
 import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material.icons.outlined.Settings
-import androidx.compose.material.icons.rounded.AdminPanelSettings
 import androidx.compose.material.icons.rounded.Category
 import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material.icons.rounded.Close
@@ -105,10 +103,6 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
-import coil.compose.AsyncImage
-import com.example.data.firebase.AuthManager
-import com.example.data.firebase.AuthState
-import com.example.data.firebase.SignInOutcome
 import com.example.data.local.SiteProfileEntity
 import com.example.data.model.SiteCategory
 import com.example.data.model.ThaiTvChannel
@@ -119,9 +113,6 @@ import com.example.ui.components.CinemaBadge
 import com.example.ui.components.CinemaRemoteIconButton
 import com.example.ui.components.InAppExtractorMode
 import com.example.ui.components.InAppStreamExtractorOverlay
-import com.example.ui.screens.AdminDashboardScreen
-import com.example.ui.screens.AdminDashboardState
-import com.example.ui.screens.AuthScreen
 import com.example.ui.screens.CategoriesScreen
 import com.example.ui.screens.CinemaPlayerScreen
 import com.example.ui.screens.FavoritesScreen
@@ -145,8 +136,6 @@ import com.example.ui.theme.TheaterSnow
 import com.example.ui.viewmodel.CineBeamViewModel
 import com.example.ui.viewmodel.PrimaryTab
 import com.example.ui.viewmodel.UiLoadState
-import com.google.firebase.auth.FirebaseUser
-import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
@@ -158,133 +147,8 @@ class MainActivity : ComponentActivity() {
     )
     setContent {
       CineBeamTheme {
-        DooTVAuthRoot()
-      }
-    }
-  }
-}
-
-@Composable
-private fun DooTVAuthRoot() {
-  val context = LocalContext.current
-  val appContext = context.applicationContext
-  val authManager = remember(appContext) { AuthManager(appContext) }
-  val isFirebaseConfigured = remember(authManager) { authManager.isFirebaseConfigured }
-  val initialAuthState = remember(authManager) { authManager.currentAuthState() }
-  val authState by authManager.observeAuthState().collectAsStateWithLifecycle(initialValue = initialAuthState)
-  val scope = rememberCoroutineScope()
-
-  var isSigningIn by remember { mutableStateOf(false) }
-  var authError by remember { mutableStateOf<String?>(null) }
-  var signInJob by remember { mutableStateOf<Job?>(null) }
-  var localOnlyFallbackAccepted by remember { mutableStateOf(false) }
-
-  LaunchedEffect(authState) {
-    if (authState is AuthState.SignedIn) {
-      signInJob = null
-      isSigningIn = false
-      authError = null
-    }
-  }
-
-  if (!isFirebaseConfigured && localOnlyFallbackAccepted) {
-    key("local_only_session") {
-      val vm: CineBeamViewModel =
-        viewModel(
-          key = "local_only_session",
-          factory = CineBeamViewModel.Factory(appContext as Application, null),
-        )
-      DooTVApp(
-        viewModel = vm,
-        currentUser = null,
-        onSignOut = { localOnlyFallbackAccepted = false },
-      )
-    }
-    return
-  }
-
-  when (val state = authState) {
-    is AuthState.Loading -> {
-      Box(
-        modifier = Modifier.fillMaxSize().background(ObsidianVoid).windowInsetsPadding(WindowInsets.safeDrawing),
-        contentAlignment = Alignment.Center,
-      ) {
-        Column(
-          horizontalAlignment = Alignment.CenterHorizontally,
-          verticalArrangement = Arrangement.spacedBy(14.dp),
-        ) {
-          CircularProgressIndicator(color = CinemaCrimson)
-          Text(
-            text = "กำลังตรวจสอบบัญชี Gmail ของคุณ…",
-            style = MaterialTheme.typography.titleMedium,
-            color = TheaterSnow,
-          )
-        }
-      }
-    }
-
-    is AuthState.SignedOut -> {
-      AuthScreen(
-        isSigningIn = isSigningIn,
-        errorMessage = authError,
-        isFirebaseConfigured = isFirebaseConfigured,
-        onSignInClick = {
-          if (isSigningIn) return@AuthScreen
-          signInJob?.cancel()
-          signInJob =
-            scope.launch {
-              isSigningIn = true
-              authError = null
-              try {
-                when (val outcome = authManager.signInWithGoogle(context)) {
-                  is SignInOutcome.Success -> {
-                    authError = null
-                  }
-                  is SignInOutcome.Cancelled -> {
-                    authError = null
-                  }
-                  is SignInOutcome.Failure -> {
-                    authError = outcome.message
-                  }
-                }
-              } finally {
-                isSigningIn = false
-                signInJob = null
-              }
-            }
-        },
-        onCancelSignIn = {
-          signInJob?.cancel()
-          signInJob = null
-          isSigningIn = false
-          authError = null
-        },
-        onContinueLocalOnly =
-          if (!isFirebaseConfigured) {
-            { localOnlyFallbackAccepted = true }
-          } else {
-            null
-          },
-      )
-    }
-
-    is AuthState.SignedIn -> {
-      val user = state.user
-      key(user.uid) {
-        val vm: CineBeamViewModel =
-          viewModel(
-            key = user.uid,
-            factory = CineBeamViewModel.Factory(appContext as Application, user),
-          )
-        DooTVApp(
-          viewModel = vm,
-          currentUser = user,
-          onSignOut = {
-            scope.launch {
-              authManager.signOut()
-            }
-          },
-        )
+        val vm: CineBeamViewModel = viewModel()
+        DooTVApp(viewModel = vm)
       }
     }
   }
@@ -298,83 +162,58 @@ private data class NavDestination(
   val tag: String,
 )
 
-private fun sideNavDestinations(isAdmin: Boolean): List<NavDestination> =
-  buildList {
-    add(
-      NavDestination(
-        tab = PrimaryTab.HOME,
-        labelRes = R.string.nav_home,
-        selectedIcon = Icons.Rounded.Home,
-        unselectedIcon = Icons.Outlined.Home,
-        tag = "nav_home",
-      )
-    )
-    add(
-      NavDestination(
-        tab = PrimaryTab.LIVE_TV,
-        labelRes = R.string.nav_live_tv,
-        selectedIcon = Icons.Rounded.LiveTv,
-        unselectedIcon = Icons.Outlined.LiveTv,
-        tag = "nav_live_tv",
-      )
-    )
-    add(
-      NavDestination(
-        tab = PrimaryTab.SEARCH,
-        labelRes = R.string.nav_search,
-        selectedIcon = Icons.Rounded.Search,
-        unselectedIcon = Icons.Outlined.Search,
-        tag = "nav_search",
-      )
-    )
-    add(
-      NavDestination(
-        tab = PrimaryTab.FAVORITES,
-        labelRes = R.string.nav_favorites,
-        selectedIcon = Icons.Rounded.Favorite,
-        unselectedIcon = Icons.Outlined.FavoriteBorder,
-        tag = "nav_favorites",
-      )
-    )
-    add(
-      NavDestination(
-        tab = PrimaryTab.HISTORY,
-        labelRes = R.string.nav_history,
-        selectedIcon = Icons.Rounded.History,
-        unselectedIcon = Icons.Outlined.History,
-        tag = "nav_history",
-      )
-    )
-    add(
-      NavDestination(
-        tab = PrimaryTab.PROFILES,
-        labelRes = R.string.nav_profiles,
-        selectedIcon = Icons.Rounded.Language,
-        unselectedIcon = Icons.Outlined.Language,
-        tag = "nav_profiles",
-      )
-    )
-    add(
-      NavDestination(
-        tab = PrimaryTab.SETTINGS,
-        labelRes = R.string.nav_settings,
-        selectedIcon = Icons.Rounded.Settings,
-        unselectedIcon = Icons.Outlined.Settings,
-        tag = "nav_settings",
-      )
-    )
-    if (isAdmin) {
-      add(
-        NavDestination(
-          tab = PrimaryTab.ADMIN,
-          labelRes = R.string.nav_admin,
-          selectedIcon = Icons.Rounded.AdminPanelSettings,
-          unselectedIcon = Icons.Outlined.AdminPanelSettings,
-          tag = "nav_admin",
-        )
-      )
-    }
-  }
+private val SIDE_NAV_DESTINATIONS =
+  listOf(
+    NavDestination(
+      tab = PrimaryTab.HOME,
+      labelRes = R.string.nav_home,
+      selectedIcon = Icons.Rounded.Home,
+      unselectedIcon = Icons.Outlined.Home,
+      tag = "nav_home",
+    ),
+    NavDestination(
+      tab = PrimaryTab.LIVE_TV,
+      labelRes = R.string.nav_live_tv,
+      selectedIcon = Icons.Rounded.LiveTv,
+      unselectedIcon = Icons.Outlined.LiveTv,
+      tag = "nav_live_tv",
+    ),
+    NavDestination(
+      tab = PrimaryTab.SEARCH,
+      labelRes = R.string.nav_search,
+      selectedIcon = Icons.Rounded.Search,
+      unselectedIcon = Icons.Outlined.Search,
+      tag = "nav_search",
+    ),
+    NavDestination(
+      tab = PrimaryTab.FAVORITES,
+      labelRes = R.string.nav_favorites,
+      selectedIcon = Icons.Rounded.Favorite,
+      unselectedIcon = Icons.Outlined.FavoriteBorder,
+      tag = "nav_favorites",
+    ),
+    NavDestination(
+      tab = PrimaryTab.HISTORY,
+      labelRes = R.string.nav_history,
+      selectedIcon = Icons.Rounded.History,
+      unselectedIcon = Icons.Outlined.History,
+      tag = "nav_history",
+    ),
+    NavDestination(
+      tab = PrimaryTab.PROFILES,
+      labelRes = R.string.nav_profiles,
+      selectedIcon = Icons.Rounded.Language,
+      unselectedIcon = Icons.Outlined.Language,
+      tag = "nav_profiles",
+    ),
+    NavDestination(
+      tab = PrimaryTab.SETTINGS,
+      labelRes = R.string.nav_settings,
+      selectedIcon = Icons.Rounded.Settings,
+      unselectedIcon = Icons.Outlined.Settings,
+      tag = "nav_settings",
+    ),
+  )
 
 private val COMPACT_BOTTOM_DESTINATIONS =
   listOf(
@@ -418,8 +257,6 @@ private val COMPACT_BOTTOM_DESTINATIONS =
 @Composable
 fun DooTVApp(
   viewModel: CineBeamViewModel,
-  currentUser: FirebaseUser?,
-  onSignOut: () -> Unit,
 ) {
   val currentTab by viewModel.currentTab.collectAsStateWithLifecycle()
   val homeState by viewModel.homeState.collectAsStateWithLifecycle()
@@ -434,7 +271,6 @@ fun DooTVApp(
   val favorites by viewModel.favorites.collectAsStateWithLifecycle()
   val updateCheckState by viewModel.updateCheckState.collectAsStateWithLifecycle()
   val startupUpdatePopup by viewModel.startupUpdatePopup.collectAsStateWithLifecycle()
-  val adminState by viewModel.adminState.collectAsStateWithLifecycle()
   val context = LocalContext.current
 
   val activeDetailPreview by viewModel.activeDetailPreview.collectAsStateWithLifecycle()
@@ -559,8 +395,6 @@ fun DooTVApp(
       ) {
         DooTVSidePanel(
           currentTab = currentTab,
-          currentUser = currentUser,
-          isAdminUser = viewModel.isAdminUser,
           activeProfile = activeProfile,
           categories = categories,
           selectedCategoryUrl = categoryState.selectedCategory?.url,
@@ -586,10 +420,7 @@ fun DooTVApp(
             continueWatching = continueWatching,
             favorites = favorites,
             updateCheckState = updateCheckState,
-            adminState = adminState,
-            currentUser = currentUser,
             viewModel = viewModel,
-            onSignOut = onSignOut,
             onOpenSideDrawer = null,
           )
         }
@@ -627,8 +458,6 @@ fun DooTVApp(
           ) {
             DooTVSidePanel(
               currentTab = currentTab,
-              currentUser = currentUser,
-              isAdminUser = viewModel.isAdminUser,
               activeProfile = activeProfile,
               categories = categories,
               selectedCategoryUrl = categoryState.selectedCategory?.url,
@@ -716,10 +545,7 @@ fun DooTVApp(
               continueWatching = continueWatching,
               favorites = favorites,
               updateCheckState = updateCheckState,
-              adminState = adminState,
-              currentUser = currentUser,
               viewModel = viewModel,
-              onSignOut = onSignOut,
               onOpenSideDrawer = { scope.launch { drawerState.open() } },
             )
           }
@@ -813,8 +639,6 @@ private fun CompactTopBar(
 @Composable
 private fun DooTVSidePanel(
   currentTab: PrimaryTab,
-  currentUser: FirebaseUser?,
-  isAdminUser: Boolean,
   activeProfile: SiteProfileEntity?,
   categories: List<SiteCategory>,
   selectedCategoryUrl: String?,
@@ -825,7 +649,6 @@ private fun DooTVSidePanel(
   modifier: Modifier = Modifier,
 ) {
   val homeNavFocusRequester = remember { FocusRequester() }
-  val destinations = remember(isAdminUser) { sideNavDestinations(isAdminUser) }
   LaunchedEffect(Unit) {
     runCatching { homeNavFocusRequester.requestFocus() }
   }
@@ -838,30 +661,21 @@ private fun DooTVSidePanel(
     contentPadding = PaddingValues(horizontal = 12.dp, vertical = 14.dp),
     verticalArrangement = Arrangement.spacedBy(6.dp),
   ) {
-    // Brand & Signed-in User Header
+    // Brand Header
     item(key = "side_brand") {
       Row(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(10.dp),
         modifier = Modifier.padding(horizontal = 6.dp, vertical = 4.dp),
       ) {
-        if (currentUser?.photoUrl != null) {
-          AsyncImage(
-            model = currentUser.photoUrl.toString(),
-            contentDescription = currentUser.displayName ?: currentUser.email,
-            contentScale = ContentScale.Crop,
-            modifier = Modifier.size(38.dp).clip(CircleShape),
-          )
-        } else {
-          Image(
-            painter = painterResource(id = R.drawable.ic_cinebeam_mark),
-            contentDescription = stringResource(R.string.app_name),
-            modifier = Modifier.size(38.dp).clip(RoundedCornerShape(10.dp)),
-          )
-        }
+        Image(
+          painter = painterResource(id = R.drawable.ic_cinebeam_mark),
+          contentDescription = stringResource(R.string.app_name),
+          modifier = Modifier.size(40.dp).clip(RoundedCornerShape(10.dp)),
+        )
         Column(modifier = Modifier.weight(1f)) {
           Text(
-            text = currentUser?.displayName?.takeIf { it.isNotBlank() } ?: stringResource(R.string.app_name),
+            text = stringResource(R.string.app_name),
             style = MaterialTheme.typography.titleMedium,
             color = TheaterSnow,
             fontWeight = FontWeight.Bold,
@@ -869,9 +683,9 @@ private fun DooTVSidePanel(
             overflow = TextOverflow.Ellipsis,
           )
           Text(
-            text = currentUser?.email?.takeIf { it.isNotBlank() } ?: "โหมดในเครื่อง",
+            text = "เก็บประวัติและรายการโปรดในเครื่อง",
             style = MaterialTheme.typography.labelSmall,
-            color = if (isAdminUser) ProjectorGold else TheaterSilver,
+            color = TheaterSilver,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
           )
@@ -934,7 +748,7 @@ private fun DooTVSidePanel(
     }
 
     // Primary Navigation Items
-    items(destinations, key = { it.tab.name }) { dest ->
+    items(SIDE_NAV_DESTINATIONS, key = { it.tab.name }) { dest ->
       val selected = currentTab == dest.tab
       val interactionSource = remember { MutableInteractionSource() }
       val isFocused by interactionSource.collectIsFocusedAsState()
@@ -945,7 +759,6 @@ private fun DooTVSidePanel(
         shape = RoundedCornerShape(12.dp),
         color =
           when {
-            selected && dest.tab == PrimaryTab.ADMIN -> ProjectorGold
             selected -> CinemaCrimson
             isFocused -> ObsidianCard
             else -> Color.Transparent
@@ -967,10 +780,8 @@ private fun DooTVSidePanel(
         ) {
           val tint =
             when {
-              selected && dest.tab == PrimaryTab.ADMIN -> ObsidianVoid
               selected || isFocused -> TheaterSnow
               dest.tab == PrimaryTab.LIVE_TV -> EmeraldLive
-              dest.tab == PrimaryTab.ADMIN -> ProjectorGold
               else -> TheaterSilver
             }
           Icon(
@@ -1110,10 +921,7 @@ private fun PrimaryTabContent(
   continueWatching: List<com.example.data.local.WatchHistoryEntity>,
   favorites: List<com.example.data.local.WatchHistoryEntity>,
   updateCheckState: AppUpdateCheckResult,
-  adminState: AdminDashboardState,
-  currentUser: FirebaseUser?,
   viewModel: CineBeamViewModel,
-  onSignOut: () -> Unit,
   onOpenSideDrawer: (() -> Unit)?,
 ) {
   when (currentTab) {
@@ -1214,29 +1022,12 @@ private fun PrimaryTabContent(
         activeProfile = activeProfile,
         updateCheckState = updateCheckState,
         isWideLayout = isWideLayout,
-        currentUserName = currentUser?.displayName.orEmpty().ifBlank { "โหมดใช้งานในเครื่อง" },
-        currentUserEmail = currentUser?.email.orEmpty().ifBlank { "ยังไม่ได้เชื่อมต่อไฟล์ตั้งค่า Firebase" },
-        currentUserPhotoUrl = currentUser?.photoUrl?.toString().orEmpty(),
-        isAdminUser = viewModel.isAdminUser,
         onSaveSettings = { audio, adBlock, preferredPlayer ->
           viewModel.saveSettings(audio, adBlock, preferredPlayer)
         },
         onCheckUpdate = { viewModel.checkForUpdate(silent = false) },
         onOpenProfiles = { viewModel.selectTab(PrimaryTab.PROFILES) },
-        onSignOut = onSignOut,
       )
-    }
-
-    PrimaryTab.ADMIN -> {
-      if (viewModel.isAdminUser) {
-        AdminDashboardScreen(
-          state = adminState,
-          isWideLayout = isWideLayout,
-          onSelectUser = { user -> viewModel.selectAdminUser(user) },
-          onClearSelectedUser = { viewModel.clearAdminSelectedUser() },
-          onRefresh = { viewModel.observeAdminUsers() },
-        )
-      }
     }
   }
 }

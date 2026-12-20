@@ -6,6 +6,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import org.json.JSONArray
 import org.json.JSONObject
 
 sealed interface AppUpdateCheckResult {
@@ -68,21 +69,34 @@ class AppUpdateChecker(private val okHttpClient: OkHttpClient) {
       }
 
       try {
-        val request =
-          Request.Builder()
-            .url(trimmed)
-            .header("Accept", "application/json")
-            .header("User-Agent", "DooTV-Android/${BuildConfig.VERSION_NAME}")
-            .build()
-
-        okHttpClient.newCall(request).execute().use { response ->
-          if (!response.isSuccessful) {
-            throw IOException("เซิร์ฟเวอร์อัปเดตตอบกลับรหัส HTTP ${response.code}")
-          }
-          val body = response.body?.string().orEmpty()
-          if (body.isBlank()) throw IOException("ไม่พบข้อมูลเวอร์ชันจากเซิร์ฟเวอร์อัปเดต")
-          parseUpdateJson(body)
+        val primaryResult = fetchUrl(trimmed)
+        if (primaryResult.first == 200 && primaryResult.second.isNotBlank()) {
+          return@withContext parseUpdateJson(primaryResult.second)
         }
+
+        // Fallback: if GitHub /releases/latest returned 404 (e.g. only pre-release exists), try /releases?per_page=5
+        val isGitHubLatest =
+          trimmed.startsWith("https://api.github.com/repos/", ignoreCase = true) &&
+            trimmed.endsWith("/releases/latest", ignoreCase = true)
+        if (primaryResult.first == 404 && isGitHubLatest) {
+          val listUrl = trimmed.removeSuffix("/latest") + "?per_page=5"
+          val listResult = fetchUrl(listUrl)
+          if (listResult.first == 200 && listResult.second.isNotBlank()) {
+            val arr = JSONArray(listResult.second)
+            for (i in 0 until arr.length()) {
+              val item = arr.optJSONObject(i) ?: continue
+              if (!item.optBoolean("draft", false)) {
+                return@withContext parseUpdateJson(item.toString())
+              }
+            }
+            return@withContext AppUpdateCheckResult.UpToDate(BuildConfig.VERSION_NAME)
+          }
+          throw IOException(
+            "ไม่พบข้อมูล Release (HTTP 404) จาก $trimmed — กรุณาตรวจสอบว่า GitHub Repository ตั้งเป็น Public (ไม่ใช่ Private) และมี Release ที่ Publish แล้ว"
+          )
+        }
+
+        throw IOException("เซิร์ฟเวอร์อัปเดตตอบกลับรหัส HTTP ${primaryResult.first}")
       } catch (e: Exception) {
         if (silentIfUnconfigured) {
           AppUpdateCheckResult.Idle
@@ -91,6 +105,26 @@ class AppUpdateChecker(private val okHttpClient: OkHttpClient) {
         }
       }
     }
+
+  private fun fetchUrl(url: String): Pair<Int, String> {
+    val acceptHeader =
+      if (url.contains("api.github.com", ignoreCase = true)) {
+        "application/vnd.github+json"
+      } else {
+        "application/json"
+      }
+    val request =
+      Request.Builder()
+        .url(url)
+        .header("Accept", acceptHeader)
+        .header("User-Agent", "DooTV-Android/${BuildConfig.VERSION_NAME}")
+        .build()
+
+    okHttpClient.newCall(request).execute().use { response ->
+      val body = response.body?.string().orEmpty()
+      return response.code to body
+    }
+  }
 
   private fun parseUpdateJson(jsonText: String): AppUpdateCheckResult {
     val json = JSONObject(jsonText)

@@ -2,12 +2,7 @@ package com.example.ui.viewmodel
 
 import android.app.Application
 import androidx.lifecycle.AndroidViewModel
-import androidx.lifecycle.ViewModel
-import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
-import com.example.data.firebase.AdminAccessPolicy
-import com.example.data.firebase.CloudUserProfile
-import com.example.data.firebase.CloudUserRepository
 import com.example.data.local.AppDatabase
 import com.example.data.local.AppPreferences
 import com.example.data.local.SiteProfileEntity
@@ -28,8 +23,6 @@ import com.example.data.network.CloudflareChallengeException
 import com.example.data.network.NetworkStatusHelper
 import com.example.data.network.SiteScraperService
 import com.example.data.repository.CineBeamRepository
-import com.example.ui.screens.AdminDashboardState
-import com.google.firebase.auth.FirebaseUser
 import java.io.File
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
@@ -54,7 +47,6 @@ enum class PrimaryTab {
   HISTORY,
   PROFILES,
   SETTINGS,
-  ADMIN,
 }
 
 sealed interface UiLoadState<out T> {
@@ -103,26 +95,11 @@ data class PlayerSession(
 
 class CineBeamViewModel(
   application: Application,
-  val currentUser: FirebaseUser?,
 ) : AndroidViewModel(application) {
-
-  class Factory(
-    private val application: Application,
-    private val user: FirebaseUser?,
-  ) : ViewModelProvider.Factory {
-    @Suppress("UNCHECKED_CAST")
-    override fun <T : ViewModel> create(modelClass: Class<T>): T {
-      return CineBeamViewModel(application, user) as T
-    }
-  }
-
-  private val uid: String = currentUser?.uid.orEmpty()
-  val isAdminUser: Boolean = AdminAccessPolicy.isVerifiedAdmin(currentUser)
 
   private val scraperService = SiteScraperService(cacheDir = File(application.cacheDir, "dootv_http_cache"))
   private val database = AppDatabase.getInstance(application)
   private val preferences = AppPreferences(application)
-  private val cloudUserRepository = CloudUserRepository(application)
   private val repository =
     CineBeamRepository(
       scraperService = scraperService,
@@ -211,9 +188,6 @@ class CineBeamViewModel(
   private val _cloudflareVerifyUrl = MutableStateFlow<String?>(null)
   val cloudflareVerifyUrl: StateFlow<String?> = _cloudflareVerifyUrl.asStateFlow()
 
-  private val _adminState = MutableStateFlow(AdminDashboardState())
-  val adminState: StateFlow<AdminDashboardState> = _adminState.asStateFlow()
-
   private val autoUnlockedUrls = mutableSetOf<String>()
   private var pendingSearchQueryAfterCf: String? = null
   private var homeJob: Job? = null
@@ -221,58 +195,16 @@ class CineBeamViewModel(
   private var detailJob: Job? = null
   private var streamJob: Job? = null
   private var historyObserverJob: Job? = null
-  private var adminUsersJob: Job? = null
-  private var adminHistoryJob: Job? = null
 
   init {
     viewModelScope.launch {
       repository.ensureDefaultProfilesSeeded()
       val localSettings = repository.settingsFlow.first()
-
-      // Register / restore this user's cloud profile and remember their last website profile across devices!
-      val restoredProfile =
-        if (currentUser != null && uid.isNotBlank()) {
-          cloudUserRepository.upsertUserOnSignIn(
-            user = currentUser,
-            fallbackProfileId = localSettings.activeProfileId,
-            fallbackBaseUrl = localSettings.baseUrl,
-          ).getOrNull()
-        } else {
-          null
-        }
-      val initialBaseUrl =
-        if (restoredProfile != null && restoredProfile.activeBaseUrl.startsWith("http", ignoreCase = true)) {
-          repository.selectSiteProfileRaw(restoredProfile.activeProfileId, restoredProfile.activeBaseUrl)
-          restoredProfile.activeBaseUrl
-        } else {
-          localSettings.baseUrl
-        }
-      refreshHomeCatalog(customBaseUrl = initialBaseUrl, forceRefresh = false)
-    }
-
-    // Real-time cloud watch history & favorites sync for this Gmail account across all devices
-    if (currentUser != null && uid.isNotBlank()) {
-      viewModelScope.launch {
-        cloudUserRepository.observeWatchHistory(uid).collect { cloudItems ->
-          repository.replaceWatchHistoryFromCloud(cloudItems.map { it.toLocalEntity() })
-        }
-      }
-
-      // Real-time cloud custom website profiles sync
-      viewModelScope.launch {
-        cloudUserRepository.observeCustomProfiles(uid).collect { cloudProfiles ->
-          repository.replaceCustomProfilesFromCloud(cloudProfiles.map { it.toSiteProfileEntity() })
-        }
-      }
+      refreshHomeCatalog(customBaseUrl = localSettings.baseUrl, forceRefresh = false)
     }
 
     // Refresh Thai Digital TV channel backup streams in background
     refreshLiveTvChannels()
-
-    // Strict Admin-only live analytics listener for verified kuaityo.pro@gmail.com
-    if (isAdminUser) {
-      observeAdminUsers()
-    }
 
     // Automatic release check on startup via Secret Environment config
     checkForUpdate(silent = true)
@@ -323,7 +255,6 @@ class CineBeamViewModel(
   }
 
   fun selectTab(tab: PrimaryTab) {
-    if (tab == PrimaryTab.ADMIN && !isAdminUser) return
     _currentTab.value = tab
   }
 
@@ -331,10 +262,6 @@ class CineBeamViewModel(
     viewModelScope.launch {
       autoUnlockedUrls.clear()
       repository.selectSiteProfile(profile)
-      // Persist this user's last selected website profile in Firestore across devices & restarts
-      if (uid.isNotBlank()) {
-        cloudUserRepository.saveActiveSiteProfile(uid, profile.id, profile.baseUrl)
-      }
       _categoryState.value = CategoryBrowseState()
       _searchState.value = SearchUiState()
       _currentTab.value = PrimaryTab.HOME
@@ -346,9 +273,6 @@ class CineBeamViewModel(
     viewModelScope.launch {
       val created = repository.addCustomSiteProfile(name, rawUrl, badgeLabel)
       if (created != null) {
-        if (uid.isNotBlank()) {
-          cloudUserRepository.upsertCustomProfile(uid, created)
-        }
         selectSiteProfile(created)
       }
     }
@@ -358,9 +282,6 @@ class CineBeamViewModel(
     viewModelScope.launch {
       val wasActive = settings.value.activeProfileId == profile.id
       repository.deleteCustomSiteProfile(profile.id)
-      if (uid.isNotBlank()) {
-        cloudUserRepository.deleteCustomProfile(uid, profile.id)
-      }
       if (wasActive) {
         val fallback = SiteProfileEntity.DEFAULT_PROFILES.first()
         selectSiteProfile(fallback)
@@ -462,28 +383,19 @@ class CineBeamViewModel(
           }
 
           // Record live TV watch in cloud & local history so Admin & user see it
-          val saved =
-            repository.recordWatchProgress(
-              movieUrl = activeDetail.url,
-              title = activeDetail.title,
-              thumbnailUrl = activeChannel.logoUrl,
-              backdropUrl = activeChannel.logoUrl,
-              categoryName = "ทีวีดิจิตอลไทย",
-              quality = "LIVE TV",
-              audioTrack = AudioTrack.THAI_DUB,
-              episodeLabel = "ช่อง ${activeChannel.number} • สด",
-              sourceUrl = liveUrl,
-              positionMs = 0L,
-              durationMs = 0L,
-            )
-          if (uid.isNotBlank()) {
-            cloudUserRepository.upsertWatchHistory(
-              uid = uid,
-              entity = saved,
-              siteName = "ทีวีดิจิตอลไทย",
-              liveTv = true,
-            )
-          }
+          repository.recordWatchProgress(
+            movieUrl = activeDetail.url,
+            title = activeDetail.title,
+            thumbnailUrl = activeChannel.logoUrl,
+            backdropUrl = activeChannel.logoUrl,
+            categoryName = "ทีวีดิจิตอลไทย",
+            quality = "LIVE TV",
+            audioTrack = AudioTrack.THAI_DUB,
+            episodeLabel = "ช่อง ${activeChannel.number} • สด",
+            sourceUrl = liveUrl,
+            positionMs = 0L,
+            durationMs = 0L,
+          )
         } else {
           val online = NetworkStatusHelper.isNetworkAvailable(getApplication())
           val msg =
@@ -817,47 +729,19 @@ class CineBeamViewModel(
 
   fun toggleFavorite(detail: MovieDetail) {
     viewModelScope.launch {
-      val saved = repository.toggleFavorite(detail)
-      if (uid.isNotBlank()) {
-        cloudUserRepository.upsertWatchHistory(
-          uid = uid,
-          entity = saved,
-          siteName = activeSiteDisplayName(),
-          liveTv = detail.url.startsWith("livetv://"),
-        )
-      }
+      repository.toggleFavorite(detail)
     }
   }
 
   fun toggleFavoriteMovieItem(movie: MovieItem) {
     viewModelScope.launch {
-      val saved = repository.toggleFavoriteFromMovieItem(movie)
-      if (uid.isNotBlank()) {
-        cloudUserRepository.upsertWatchHistory(
-          uid = uid,
-          entity = saved,
-          siteName = activeSiteDisplayName(),
-          liveTv = movie.url.startsWith("livetv://"),
-        )
-      }
+      repository.toggleFavoriteFromMovieItem(movie)
     }
   }
 
   fun removeFavorite(movieUrl: String) {
     viewModelScope.launch {
-      val updated = repository.removeFavorite(movieUrl)
-      if (uid.isNotBlank()) {
-        if (updated == null) {
-          cloudUserRepository.deleteWatchHistoryItem(uid, movieUrl)
-        } else {
-          cloudUserRepository.upsertWatchHistory(
-            uid = uid,
-            entity = updated,
-            siteName = activeSiteDisplayName(),
-            liveTv = movieUrl.startsWith("livetv://"),
-          )
-        }
-      }
+      repository.removeFavorite(movieUrl)
     }
   }
 
@@ -943,28 +827,19 @@ class CineBeamViewModel(
       )
 
     viewModelScope.launch {
-      val saved =
-        repository.recordWatchProgress(
-          movieUrl = detail.url,
-          title = detail.title,
-          thumbnailUrl = detail.thumbnailUrl,
-          backdropUrl = detail.backdropUrl,
-          categoryName = detail.genres.firstOrNull().orEmpty(),
-          quality = detail.quality,
-          audioTrack = source.audioTrack,
-          episodeLabel = source.episodeLabel,
-          sourceUrl = source.embedOrPageUrl,
-          positionMs = resumePositionMs,
-          durationMs = _activeHistoryForDetail.value?.durationMs ?: 0L,
-        )
-      if (uid.isNotBlank()) {
-        cloudUserRepository.upsertWatchHistory(
-          uid = uid,
-          entity = saved,
-          siteName = activeSiteDisplayName(),
-          liveTv = false,
-        )
-      }
+      repository.recordWatchProgress(
+        movieUrl = detail.url,
+        title = detail.title,
+        thumbnailUrl = detail.thumbnailUrl,
+        backdropUrl = detail.backdropUrl,
+        categoryName = detail.genres.firstOrNull().orEmpty(),
+        quality = detail.quality,
+        audioTrack = source.audioTrack,
+        episodeLabel = source.episodeLabel,
+        sourceUrl = source.embedOrPageUrl,
+        positionMs = resumePositionMs,
+        durationMs = _activeHistoryForDetail.value?.durationMs ?: 0L,
+      )
     }
 
     streamJob =
@@ -1105,14 +980,6 @@ class CineBeamViewModel(
           positionMs = positionMs,
           durationMs = durationMs,
         )
-      if (uid.isNotBlank()) {
-        cloudUserRepository.upsertWatchHistory(
-          uid = uid,
-          entity = saved,
-          siteName = if (session.isLiveTv) "ทีวีดิจิตอลไทย" else activeSiteDisplayName(),
-          liveTv = session.isLiveTv,
-        )
-      }
     }
   }
 
@@ -1127,18 +994,12 @@ class CineBeamViewModel(
   fun removeHistoryItem(movieUrl: String) {
     viewModelScope.launch {
       repository.removeHistoryItem(movieUrl)
-      if (uid.isNotBlank()) {
-        cloudUserRepository.deleteWatchHistoryItem(uid, movieUrl)
-      }
     }
   }
 
   fun clearAllHistory() {
     viewModelScope.launch {
       repository.clearAllHistory()
-      if (uid.isNotBlank()) {
-        cloudUserRepository.clearWatchHistory(uid)
-      }
     }
   }
 
@@ -1149,9 +1010,6 @@ class CineBeamViewModel(
   ) {
     viewModelScope.launch {
       repository.saveSettings(preferredAudio, adBlockEnabled, preferredPlayer)
-      if (uid.isNotBlank()) {
-        cloudUserRepository.saveUserPreferences(uid, preferredAudio.name, adBlockEnabled)
-      }
     }
   }
 
@@ -1172,81 +1030,6 @@ class CineBeamViewModel(
 
   fun dismissStartupUpdatePopup() {
     _startupUpdatePopup.value = null
-  }
-
-  // =========================================================================
-  // Admin Analytics Actions (Strictly for verified kuaityo.pro@gmail.com ONLY)
-  // =========================================================================
-
-  fun observeAdminUsers() {
-    if (!isAdminUser) return
-    adminUsersJob?.cancel()
-    _adminState.update { it.copy(isLoadingUsers = true, errorMessage = null) }
-    adminUsersJob =
-      viewModelScope.launch {
-        cloudUserRepository.observeAllUsersForAdmin().collect { result ->
-          result
-            .onSuccess { users ->
-              _adminState.update { current ->
-                current.copy(
-                  isLoadingUsers = false,
-                  users = users,
-                  errorMessage = null,
-                )
-              }
-            }
-            .onFailure { err ->
-              _adminState.update {
-                it.copy(
-                  isLoadingUsers = false,
-                  errorMessage = err.message ?: "ไม่สามารถดึงรายชื่อผู้ใช้งานได้",
-                )
-              }
-            }
-        }
-      }
-  }
-
-  fun selectAdminUser(targetUser: CloudUserProfile) {
-    if (!isAdminUser) return
-    val targetUid = targetUser.userId.ifBlank { targetUser.id }
-    adminHistoryJob?.cancel()
-    _adminState.update {
-      it.copy(
-        selectedUser = targetUser,
-        isLoadingUserHistory = true,
-        selectedUserHistory = emptyList(),
-        errorMessage = null,
-      )
-    }
-    adminHistoryJob =
-      viewModelScope.launch {
-        cloudUserRepository
-          .fetchUserWatchHistoryForAdmin(targetUid)
-          .onSuccess { items ->
-            _adminState.update {
-              it.copy(
-                isLoadingUserHistory = false,
-                selectedUserHistory = items,
-              )
-            }
-          }
-          .onFailure { err ->
-            _adminState.update {
-              it.copy(
-                isLoadingUserHistory = false,
-                errorMessage = err.message ?: "ไม่สามารถดึงประวัติการรับชมของผู้ใช้นี้ได้",
-              )
-            }
-          }
-      }
-  }
-
-  fun clearAdminSelectedUser() {
-    adminHistoryJob?.cancel()
-    _adminState.update {
-      it.copy(selectedUser = null, isLoadingUserHistory = false, selectedUserHistory = emptyList())
-    }
   }
 
   private fun pickBestSource(

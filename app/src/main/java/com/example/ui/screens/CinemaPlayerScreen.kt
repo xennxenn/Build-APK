@@ -5,8 +5,10 @@ import android.content.Context
 import android.content.ContextWrapper
 import android.content.pm.ActivityInfo
 import android.graphics.Color as AndroidColor
+import android.os.Build
 import android.view.KeyEvent as AndroidKeyEvent
 import android.view.ViewGroup
+import android.view.ViewTreeObserver
 import android.view.WindowManager
 import androidx.activity.compose.BackHandler
 import androidx.annotation.OptIn
@@ -200,20 +202,65 @@ fun CinemaPlayerScreen(
   val activity = remember(context) { context.findActivity() }
   var forceLandscapeInPlayer by remember { mutableStateOf(false) }
 
-  // Keep projector/TV screen awake and hide system bars for true cinema immersion
+  // Keep screen awake, hide status & navigation bars, and draw edge-to-edge across display cutouts
+  // so video plays truly fullscreen with zero reserved bar space.
   DisposableEffect(activity) {
     val window = activity?.window
-    if (window != null) {
-      window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-      val controller = WindowCompat.getInsetsController(window, window.decorView)
+    val previousCutoutMode =
+      if (window != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+        window.attributes.layoutInDisplayCutoutMode
+      } else {
+        0
+      }
+
+    fun applyTrueFullscreen() {
+      val w = window ?: return
+      WindowCompat.setDecorFitsSystemWindows(w, false)
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+        w.attributes =
+          w.attributes.apply {
+            layoutInDisplayCutoutMode =
+              WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+          }
+      } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+        w.attributes =
+          w.attributes.apply {
+            layoutInDisplayCutoutMode =
+              WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+          }
+      }
+      val controller = WindowCompat.getInsetsController(w, w.decorView)
       controller.systemBarsBehavior =
         WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
       controller.hide(WindowInsetsCompat.Type.systemBars())
     }
+
+    val focusListener =
+      ViewTreeObserver.OnWindowFocusChangeListener { hasFocus ->
+        if (hasFocus) {
+          applyTrueFullscreen()
+        }
+      }
+
+    if (window != null) {
+      window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+      applyTrueFullscreen()
+      window.decorView.viewTreeObserver.addOnWindowFocusChangeListener(focusListener)
+    }
+
     onDispose {
       activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
       if (window != null) {
+        runCatching {
+          window.decorView.viewTreeObserver.removeOnWindowFocusChangeListener(focusListener)
+        }
         window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+          window.attributes =
+            window.attributes.apply {
+              layoutInDisplayCutoutMode = previousCutoutMode
+            }
+        }
         val controller = WindowCompat.getInsetsController(window, window.decorView)
         controller.show(WindowInsetsCompat.Type.systemBars())
       }
@@ -224,6 +271,15 @@ fun CinemaPlayerScreen(
   var showAspectPicker by remember { mutableStateOf(false) }
   var showQualityPicker by remember { mutableStateOf(false) }
   var lastInteractionToken by remember { mutableIntStateOf(0) }
+
+  // Re-assert immersive fullscreen whenever controls hide or orientation changes
+  LaunchedEffect(activity, showControls, forceLandscapeInPlayer) {
+    val w = activity?.window ?: return@LaunchedEffect
+    val controller = WindowCompat.getInsetsController(w, w.decorView)
+    controller.systemBarsBehavior =
+      WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+    controller.hide(WindowInsetsCompat.Type.systemBars())
+  }
   var osdFeedbackText by remember { mutableStateOf<String?>(null) }
   var aspectMode by remember { mutableStateOf(VideoAspectMode.ORIGINAL) }
   var playerError by remember(session.currentSource.id, session.resolvedStream?.streamUrl) {
@@ -1218,7 +1274,7 @@ fun CinemaPlayerScreen(
       }
     }
 
-    // 6. Cinema HUD Overlay (Native ExoPlayer) with Safe Drawing Insets
+    // 6. Fullscreen Cinema HUD Overlay (zero reserved status/nav bar space)
     AnimatedVisibility(
       visible = useNativeExoPlayer && showControls && activeError == null && !showInAppExtractor,
       enter = fadeIn(),
@@ -1236,7 +1292,6 @@ fun CinemaPlayerScreen(
                 1.0f to ObsidianVoid.copy(alpha = 0.94f),
               )
             )
-            .windowInsetsPadding(WindowInsets.safeDrawing)
       ) {
         // Top HUD Bar
         Row(
