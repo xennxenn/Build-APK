@@ -80,13 +80,14 @@ jobs:
           FEED_URL="${CUSTOM_FEED_URL:-https://api.github.com/repos/${REPO}/releases/latest}"
 
           echo "version_name=${CLEAN_VER}" >> "$GITHUB_OUTPUT"
-          echo "version_code=${RUN_NUMBER}" >> "$GITHUB_OUTPUT"
+          VERSION_CODE=$((1000 + RUN_NUMBER))
+          echo "version_code=${VERSION_CODE}" >> "$GITHUB_OUTPUT"
           echo "tag_name=${TAG_NAME}" >> "$GITHUB_OUTPUT"
           echo "apk_name=DooTV-${TAG_NAME}.apk" >> "$GITHUB_OUTPUT"
 
           # Inject the repository's GitHub Releases API URL into .env for Secrets Gradle Plugin
           printf 'DOOTV_UPDATE_FEED_URL=%s\n' "$FEED_URL" > .env
-          echo "Configured release ${TAG_NAME} (versionCode=${RUN_NUMBER}) with update feed ${FEED_URL}"
+          echo "Configured release ${TAG_NAME} (versionCode=${VERSION_CODE}) with update feed ${FEED_URL}"
 
           # If app/google-services.json was omitted from git, allow injecting it from GitHub Secret
           if [ ! -s app/google-services.json ] && [ -n "$GOOGLE_SERVICES_JSON" ]; then
@@ -94,18 +95,103 @@ jobs:
             echo "Injected app/google-services.json from GOOGLE_SERVICES_JSON secret."
           fi
 
-      - name: Prepare debug keystore
+      - name: Restore cached signing keystore (fallback)
+        uses: actions/cache@v4
+        with:
+          path: .ci-keystore
+          key: dootv-signing-keystore-v1-${{ github.repository_id }}
+
+      - name: Prepare consistent signing keystore (required for in-place APK updates)
+        id: keystore
+        env:
+          DOOTV_KEYSTORE_BASE64: ${{ secrets.DOOTV_KEYSTORE_BASE64 }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
         run: |
-          if [ -f debug.keystore.base64 ] && [ -s debug.keystore.base64 ]; then
-            tr -d '\r\n ' < debug.keystore.base64 | base64 -d > debug.keystore || rm -f debug.keystore
+          set -e
+          mkdir -p .ci-keystore
+          KS_SOURCE=""
+
+          # 1) Highest priority: private GitHub Secret DOOTV_KEYSTORE_BASE64
+          if [ -n "$DOOTV_KEYSTORE_BASE64" ]; then
+            printf '%s' "$DOOTV_KEYSTORE_BASE64" | tr -d '\r\n ' | base64 -d > debug.keystore
+            if keytool -list -keystore debug.keystore -storepass android -alias androiddebugkey >/dev/null 2>&1; then
+              KS_SOURCE="GitHub Secret (DOOTV_KEYSTORE_BASE64)"
+            else
+              rm -f debug.keystore
+            fi
           fi
+
+          # 2) Repository debug.keystore.base64 (matches AI Studio's debug keystore)
+          if [ ! -s debug.keystore ] && [ -f debug.keystore.base64 ] && [ -s debug.keystore.base64 ]; then
+            tr -d '\r\n ' < debug.keystore.base64 | base64 -d > debug.keystore || rm -f debug.keystore
+            if [ -s debug.keystore ] && keytool -list -keystore debug.keystore -storepass android -alias androiddebugkey >/dev/null 2>&1; then
+              KS_SOURCE="Repository debug.keystore.base64"
+            else
+              rm -f debug.keystore
+            fi
+          fi
+
+          # 3) Persistent orphan branch 'signing-keystore' (never expires; auto-created once if repo omitted debug.keystore.base64)
+          if [ ! -s debug.keystore ]; then
+            if git fetch --depth=1 origin signing-keystore >/dev/null 2>&1; then
+              if git show origin/signing-keystore:debug.keystore.base64 2>/dev/null | tr -d '\r\n ' | base64 -d > debug.keystore; then
+                if [ -s debug.keystore ] && keytool -list -keystore debug.keystore -storepass android -alias androiddebugkey >/dev/null 2>&1; then
+                  KS_SOURCE="Persistent branch (signing-keystore)"
+                else
+                  rm -f debug.keystore
+                fi
+              fi
+            fi
+          fi
+
+          # 4) Fallback to GitHub Actions cache
+          if [ ! -s debug.keystore ] && [ -s .ci-keystore/debug.keystore ]; then
+            cp .ci-keystore/debug.keystore debug.keystore
+            if keytool -list -keystore debug.keystore -storepass android -alias androiddebugkey >/dev/null 2>&1; then
+              KS_SOURCE="GitHub Actions cache"
+            else
+              rm -f debug.keystore
+            fi
+          fi
+
+          # 5) First-ever run with no keystore anywhere: generate ONCE and persist permanently
           if [ ! -s debug.keystore ]; then
             rm -f debug.keystore
-            keytool -genkey -v -keystore debug.keystore -storepass android \
-              -alias androiddebugkey -keypass android -keyalg RSA \
-              -keysize 2048 -validity 10000 \
+            keytool -genkeypair -v -keystore debug.keystore -storetype PKCS12 \
+              -storepass android -alias androiddebugkey -keypass android \
+              -keyalg RSA -keysize 2048 -validity 10000 \
               -dname "CN=Android Debug,O=Android,C=US"
+            KS_SOURCE="Generated once & persisted to signing-keystore branch"
+
+            # Persist permanently to isolated orphan branch 'signing-keystore' so future updates always match!
+            TMP_KS_DIR="/tmp/dootv-ks-persist"
+            rm -rf "$TMP_KS_DIR"
+            mkdir -p "$TMP_KS_DIR"
+            base64 -w 0 debug.keystore > "$TMP_KS_DIR/debug.keystore.base64"
+            (
+              cd "$TMP_KS_DIR"
+              git init -q
+              git config user.name "github-actions[bot]"
+              git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+              git checkout -q --orphan signing-keystore
+              git add debug.keystore.base64
+              git commit -q -m "Persist consistent APK signing keystore for in-place updates"
+              git remote add origin "https://x-access-token:${GITHUB_TOKEN}@github.com/${REPO}.git"
+              git push -q origin signing-keystore
+            ) || echo "::warning::Could not push signing-keystore branch; keystore cached via actions/cache."
+            rm -rf "$TMP_KS_DIR"
           fi
+
+          # Keep cache copy up-to-date too
+          cp debug.keystore .ci-keystore/debug.keystore
+
+          SHA256=$(keytool -list -v -keystore debug.keystore -storepass android -alias androiddebugkey \
+            | awk '/SHA256:/ {print $2; exit}')
+          echo "Using signing keystore from: ${KS_SOURCE}"
+          echo "Signing certificate SHA-256: ${SHA256}"
+          echo "source=${KS_SOURCE}" >> "$GITHUB_OUTPUT"
+          echo "sha256=${SHA256}" >> "$GITHUB_OUTPUT"
 
       - name: Build DooTV APK
         run: |
@@ -146,8 +232,12 @@ jobs:
           REF_TYPE: ${{ github.ref_type }}
           TAG_NAME: ${{ steps.meta.outputs.tag_name }}
           VERSION_NAME: ${{ steps.meta.outputs.version_name }}
+          VERSION_CODE: ${{ steps.meta.outputs.version_code }}
           APK_NAME: ${{ steps.meta.outputs.apk_name }}
+          KS_SHA256: ${{ steps.keystore.outputs.sha256 }}
         run: |
+          NOTES="DooTV v${VERSION_NAME} (Build ${VERSION_CODE}) | Signing SHA-256: ${KS_SHA256}"
+
           set +e
           if gh release view "$TAG_NAME" >/dev/null 2>&1; then
             RELEASE_OUT=$(gh release upload "$TAG_NAME" "$APK_NAME" --clobber 2>&1)
@@ -158,14 +248,14 @@ jobs:
           elif [ "$REF_TYPE" = "tag" ]; then
             RELEASE_OUT=$(gh release create "$TAG_NAME" "$APK_NAME" \
               --title "DooTV v${VERSION_NAME}" \
-              --generate-notes \
+              --notes "$NOTES" \
               --latest 2>&1)
             RELEASE_STATUS=$?
           else
             RELEASE_OUT=$(gh release create "$TAG_NAME" "$APK_NAME" \
               --target "$GITHUB_SHA" \
               --title "DooTV v${VERSION_NAME}" \
-              --generate-notes \
+              --notes "$NOTES" \
               --latest 2>&1)
             RELEASE_STATUS=$?
           fi
