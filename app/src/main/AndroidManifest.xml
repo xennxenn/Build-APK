@@ -4,6 +4,11 @@
 
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
 
     <!-- Optional features so APK installs smoothly on Android Projectors, Android TV, Boxes & Tablets -->
     <uses-feature
@@ -48,6 +53,18 @@
         android:supportsRtl="true"
         android:theme="@style/Theme.MyApplication"
         android:usesCleartextTraffic="false">
+
+        <!-- Google Cast SDK OptionsProvider (Default Media Receiver + Lock Screen Controls) -->
+        <meta-data
+            android:name="com.google.android.gms.cast.framework.OPTIONS_PROVIDER_CLASS_NAME"
+            android:value="com.example.data.cast.DooTvCastOptionsProvider" />
+
+        <!-- Keeps LAN Cast relay & Wi-Fi active smoothly while phone screen is turned off -->
+        <service
+            android:name="com.example.data.cast.CastRelayForegroundService"
+            android:exported="false"
+            android:foregroundServiceType="mediaPlayback" />
+
         <activity
             android:name=".MainActivity"
             android:banner="@drawable/tv_banner"

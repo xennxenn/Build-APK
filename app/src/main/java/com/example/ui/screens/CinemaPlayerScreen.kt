@@ -40,8 +40,10 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.AspectRatio
 import androidx.compose.material.icons.rounded.Cast
+import androidx.compose.material.icons.rounded.CastConnected
 import androidx.compose.material.icons.rounded.ClosedCaption
 import androidx.compose.material.icons.rounded.Dns
+import androidx.compose.material.icons.rounded.OpenInNew
 import androidx.compose.material.icons.rounded.Forward10
 import androidx.compose.material.icons.rounded.HighQuality
 import androidx.compose.material.icons.rounded.Language
@@ -106,12 +108,16 @@ import androidx.media3.exoplayer.upstream.DefaultLoadErrorHandlingPolicy
 import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
 import com.example.R
+import com.example.data.cast.CastTransportMode
+import com.example.data.cast.CastUiState
+import com.example.data.cast.ChromecastManager
 import com.example.data.local.ExternalPlayerPreference
 import com.example.data.model.AudioTrack
 import com.example.data.model.VideoServerSource
 import com.example.data.network.NetworkStatusHelper
 import com.example.data.network.SafeUrlValidator
 import com.example.data.network.SiteScraperService
+import com.example.ui.components.ChromecastRemoteView
 import com.example.ui.components.CinemaActionButton
 import com.example.ui.components.CinemaBadge
 import com.example.ui.components.CinemaFilterChip
@@ -189,6 +195,9 @@ fun CinemaPlayerScreen(
   okHttpClient: OkHttpClient,
   adBlockEnabled: Boolean,
   preferredPlayer: ExternalPlayerPreference,
+  castManager: ChromecastManager,
+  castState: CastUiState,
+  onOpenCastPicker: () -> Unit,
   onSwitchAudioTrack: (AudioTrack) -> Unit,
   onSwitchSource: (VideoServerSource, Boolean) -> Unit,
   onStreamCaptured: (String, Map<String, String>) -> Unit = { _, _ -> },
@@ -201,6 +210,7 @@ fun CinemaPlayerScreen(
   val context = LocalContext.current
   val activity = remember(context) { context.findActivity() }
   var forceLandscapeInPlayer by remember { mutableStateOf(false) }
+  val isCasting = castState.isConnected
 
   // Keep screen awake, hide status & navigation bars, and draw edge-to-edge across display cutouts
   // so video plays truly fullscreen with zero reserved bar space.
@@ -272,13 +282,20 @@ fun CinemaPlayerScreen(
   var showQualityPicker by remember { mutableStateOf(false) }
   var lastInteractionToken by remember { mutableIntStateOf(0) }
 
-  // Re-assert immersive fullscreen whenever controls hide or orientation changes
-  LaunchedEffect(activity, showControls, forceLandscapeInPlayer) {
+  // Re-assert immersive fullscreen for local viewing, OR release screen wake-lock when casting
+  // so the user can turn off their phone screen while the TV keeps playing smoothly!
+  LaunchedEffect(activity, showControls, forceLandscapeInPlayer, isCasting) {
     val w = activity?.window ?: return@LaunchedEffect
     val controller = WindowCompat.getInsetsController(w, w.decorView)
-    controller.systemBarsBehavior =
-      WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
-    controller.hide(WindowInsetsCompat.Type.systemBars())
+    if (isCasting) {
+      w.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+      controller.show(WindowInsetsCompat.Type.systemBars())
+    } else {
+      w.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+      controller.systemBarsBehavior =
+        WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+      controller.hide(WindowInsetsCompat.Type.systemBars())
+    }
   }
   var osdFeedbackText by remember { mutableStateOf<String?>(null) }
   var aspectMode by remember { mutableStateOf(VideoAspectMode.ORIGINAL) }
@@ -337,9 +354,9 @@ fun CinemaPlayerScreen(
   val preferExternalForStream =
     preferredPlayer != ExternalPlayerPreference.INTERNAL_EXO && !forceInternalNow
   val useNativeExoPlayer =
-    resolved != null && resolved.isDirectMedia && !preferExternalForStream
+    resolved != null && resolved.isDirectMedia && !preferExternalForStream && !isCasting
   val showExternalHandoffCard =
-    resolved != null && resolved.isDirectMedia && preferExternalForStream
+    resolved != null && resolved.isDirectMedia && preferExternalForStream && !isCasting
   val noDirectStreamFound =
     !session.isResolving && resolved != null && !resolved.isDirectMedia
   val activeError = playerError ?: session.errorMessage
@@ -558,13 +575,63 @@ fun CinemaPlayerScreen(
     }
   }
 
-  // Periodic background auto-save every 10s WITHOUT mutating Compose state on the PlayerView tree
-  LaunchedEffect(exoPlayer, isLiveStream) {
-    if (exoPlayer == null || isLiveStream) return@LaunchedEffect
+  // Track last Chromecast position so disconnecting seamlessly resumes local ExoPlayer at the exact timestamp
+  var lastCastPosMs by remember(session.detail.url, session.currentSource.id) { mutableLongStateOf(0L) }
+  var castTriggerNonce by remember { mutableIntStateOf(0) }
+  var requestedCastMode by remember(session.currentSource.id, resolved?.streamUrl) {
+    mutableStateOf<CastTransportMode?>(null)
+  }
+
+  LaunchedEffect(isCasting, castState.currentPositionMs) {
+    if (isCasting && castState.currentPositionMs > 0L) {
+      lastCastPosMs = castState.currentPositionMs
+    }
+  }
+
+  // Seamlessly hand off stream to Chromecast TV whenever Cast connects or source/episode changes
+  LaunchedEffect(isCasting, resolved?.streamUrl, session.currentSource.id, castTriggerNonce, requestedCastMode) {
+    if (isCasting && resolved != null && resolved.isDirectMedia) {
+      exoPlayer?.pause()
+      val handoffPos =
+        if (isLiveStream) 0L
+        else {
+          val localPos = exoPlayer?.currentPosition?.takeIf { it > 3_000L }
+          localPos ?: lastCastPosMs.takeIf { it > 3_000L } ?: session.resumePositionMs
+        }
+      castManager.castStream(
+        title = session.detail.title,
+        subtitle = "${session.currentSource.episodeLabel} • ${session.selectedTrack.displayName}",
+        posterUrl = session.detail.backdropUrl.ifBlank { session.detail.thumbnailUrl },
+        streamUrl = resolved.streamUrl,
+        headers = resolved.headers,
+        isHls = resolved.isHls,
+        isLive = isLiveStream,
+        startPositionMs = handoffPos,
+        okHttpClient = okHttpClient,
+        forceMode = requestedCastMode,
+      )
+    }
+  }
+
+  // When Chromecast disconnects while still in player, seamlessly seek local ExoPlayer to the TV's last timestamp
+  LaunchedEffect(isCasting, exoPlayer) {
+    if (!isCasting && exoPlayer != null && !isLiveStream && lastCastPosMs > 3_000L) {
+      exoPlayer.seekTo(lastCastPosMs)
+      exoPlayer.playWhenReady = true
+    }
+  }
+
+  // Periodic background auto-save every 10s (supports both local ExoPlayer & Chromecast TV playback!)
+  LaunchedEffect(exoPlayer, isLiveStream, isCasting) {
+    if (isLiveStream) return@LaunchedEffect
     while (true) {
       delay(10_000L)
-      val pos = exoPlayer.currentPosition.coerceAtLeast(0L)
-      val dur = exoPlayer.duration.takeIf { it != C.TIME_UNSET && it > 0L } ?: 0L
+      val pos =
+        if (isCasting) castState.currentPositionMs.coerceAtLeast(0L)
+        else exoPlayer?.currentPosition?.coerceAtLeast(0L) ?: 0L
+      val dur =
+        if (isCasting) castState.durationMs.coerceAtLeast(0L)
+        else exoPlayer?.duration?.takeIf { it != C.TIME_UNSET && it > 0L } ?: 0L
       if (pos > 3_000L) {
         onSaveProgress(pos, dur)
       }
@@ -573,6 +640,9 @@ fun CinemaPlayerScreen(
 
   fun currentPosAndDur(): Pair<Long, Long> {
     if (isLiveStream) return 0L to 0L
+    if (isCasting) {
+      return castState.currentPositionMs.coerceAtLeast(0L) to castState.durationMs.coerceAtLeast(0L)
+    }
     val pos = exoPlayer?.currentPosition?.coerceAtLeast(0L) ?: session.resumePositionMs
     val dur = exoPlayer?.duration?.takeIf { it != C.TIME_UNSET && it > 0L } ?: 0L
     return pos to dur
@@ -878,6 +948,56 @@ fun CinemaPlayerScreen(
         )
         .testTag("cinema_player_root")
   ) {
+    // 0. Chromecast TV Remote Control View (when connected to Chromecast / Google TV)
+    if (isCasting && !showInAppExtractor) {
+      val nextServerIdx =
+        if (session.detail.sources.size > 1) {
+          (session.detail.sources.indexOfFirst { it.id == session.currentSource.id } + 1) %
+            session.detail.sources.size
+        } else {
+          -1
+        }
+      ChromecastRemoteView(
+        title = session.detail.title,
+        episodeLabel = session.currentSource.episodeLabel,
+        posterUrl = session.detail.backdropUrl.ifBlank { session.detail.thumbnailUrl },
+        castState = castState,
+        hasPrevEpisode = prevEpisodeSource != null,
+        hasNextEpisode = nextEpisodeSource != null,
+        hasAlternateServer = nextServerIdx >= 0,
+        onBack = {
+          val (pos, dur) = currentPosAndDur()
+          onClose(pos, dur)
+        },
+        onOpenCastPicker = onOpenCastPicker,
+        onTogglePlayPause = { castManager.togglePlayPause() },
+        onSeekTo = { posMs -> castManager.seekTo(posMs) },
+        onSeekRelative = { delta -> castManager.seekRelative(delta) },
+        onVolumeChange = { vol -> castManager.setVolume(vol) },
+        onToggleMute = { castManager.toggleMute() },
+        onPrevEpisode = { prevEpisodeSource?.let { onSwitchSource(it, false) } },
+        onNextEpisode = { nextEpisodeSource?.let { onSwitchSource(it, false) } },
+        onToggleTransportMode = {
+          requestedCastMode =
+            if (castState.transportMode == CastTransportMode.LAN_RELAY) CastTransportMode.DIRECT
+            else CastTransportMode.LAN_RELAY
+          castTriggerNonce++
+        },
+        onSwitchServer = {
+          if (nextServerIdx >= 0) {
+            onSwitchSource(session.detail.sources[nextServerIdx], !isLiveStream)
+          }
+        },
+        onRetryCast = { castTriggerNonce++ },
+        onDisconnectAndPlayLocally = {
+          val pos = castState.currentPositionMs.coerceAtLeast(0L)
+          if (pos > 0L) lastCastPosMs = pos
+          castManager.disconnect()
+        },
+      )
+      return@Box
+    }
+
     // 1. Native Hardware-Accelerated Media3 ExoPlayer Surface with REAL Aspect Ratio Enforcement
     if (useNativeExoPlayer && exoPlayer != null) {
       AspectEnforcedVideoSurface(
@@ -1366,10 +1486,23 @@ fun CinemaPlayerScreen(
           }
 
           Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            if (castState.isCastSupported) {
+              CinemaActionButton(
+                text = if (isCasting) "กำลังแคสต์" else "Cast ทีวี",
+                icon = if (isCasting) Icons.Rounded.CastConnected else Icons.Rounded.Cast,
+                primary = false,
+                selected = isCasting,
+                onClick = {
+                  lastInteractionToken++
+                  onOpenCastPicker()
+                },
+                modifier = Modifier.testTag("player_hud_chromecast_button"),
+              )
+            }
             if (resolved != null && resolved.isDirectMedia) {
               CinemaActionButton(
                 text = "VLC / MX",
-                icon = Icons.Rounded.Cast,
+                icon = Icons.Rounded.OpenInNew,
                 primary = false,
                 onClick = {
                   exoPlayer?.pause()

@@ -1,15 +1,21 @@
 package com.example
 
+import android.Manifest
 import android.app.Application
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.view.KeyEvent as AndroidKeyEvent
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.core.content.ContextCompat
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -46,6 +52,8 @@ import androidx.compose.material.icons.outlined.Language
 import androidx.compose.material.icons.outlined.LiveTv
 import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material.icons.outlined.Settings
+import androidx.compose.material.icons.rounded.Cast
+import androidx.compose.material.icons.rounded.CastConnected
 import androidx.compose.material.icons.rounded.Category
 import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material.icons.rounded.Close
@@ -103,11 +111,15 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
+import com.example.data.cast.CastUiState
+import com.example.data.cast.ChromecastManager
 import com.example.data.local.SiteProfileEntity
 import com.example.data.model.SiteCategory
 import com.example.data.model.ThaiTvChannel
 import com.example.data.network.AppUpdateCheckResult
 import com.example.data.network.SafeUrlValidator
+import com.example.ui.components.CastDevicePickerDialog
+import com.example.ui.components.ChromecastMiniControllerBar
 import com.example.ui.components.CinemaActionButton
 import com.example.ui.components.CinemaBadge
 import com.example.ui.components.CinemaRemoteIconButton
@@ -290,6 +302,33 @@ fun DooTVApp(
         ?: siteProfiles.firstOrNull()
     }
 
+  val castManager = remember(context) { ChromecastManager.getInstance(context) }
+  val castState by castManager.state.collectAsStateWithLifecycle()
+  var showCastPicker by remember { mutableStateOf(false) }
+
+  val notificationPermissionLauncher =
+    rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { _ ->
+      // Background casting still runs even if declined; granting enables lock-screen notification controls.
+    }
+  val openCastPicker: () -> Unit = {
+    if (
+      Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+        ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) !=
+          PackageManager.PERMISSION_GRANTED
+    ) {
+      notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+    }
+    showCastPicker = true
+  }
+
+  if (showCastPicker) {
+    CastDevicePickerDialog(
+      castManager = castManager,
+      castState = castState,
+      onDismiss = { showCastPicker = false },
+    )
+  }
+
   val availableUpdate = startupUpdatePopup
   if (availableUpdate != null && playerSession == null) {
     StartupUpdateDialog(
@@ -344,6 +383,9 @@ fun DooTVApp(
         okHttpClient = viewModel.okHttpClient,
         adBlockEnabled = settings.adBlockEnabled,
         preferredPlayer = settings.preferredPlayer,
+        castManager = castManager,
+        castState = castState,
+        onOpenCastPicker = openCastPicker,
         onSwitchAudioTrack = { track -> viewModel.switchPlayerAudioTrack(track) },
         onSwitchSource = { source, keepPos -> viewModel.switchPlayerSource(source, keepPos) },
         onStreamCaptured = { url, headers -> viewModel.onSnifferCapturedStream(url, headers) },
@@ -399,30 +441,42 @@ fun DooTVApp(
           categories = categories,
           selectedCategoryUrl = categoryState.selectedCategory?.url,
           favoritesCount = favorites.size,
+          castState = castState,
+          onOpenCastPicker = openCastPicker,
           onSelectTab = { viewModel.selectTab(it) },
           onSelectCategory = { cat -> viewModel.openCategoryFromSide(cat) },
           onOpenProfiles = { viewModel.selectTab(PrimaryTab.PROFILES) },
           modifier = Modifier.width(232.dp).fillMaxHeight(),
         )
-        Box(modifier = Modifier.weight(1f).fillMaxHeight()) {
-          PrimaryTabContent(
-            currentTab = currentTab,
-            isWideLayout = true,
-            homeState = homeState,
-            liveTvChannels = liveTvChannels,
-            isRefreshingLiveTv = isRefreshingLiveTv,
-            activeProfile = activeProfile,
-            siteProfiles = siteProfiles,
-            categoryState = categoryState,
-            searchState = searchState,
-            settings = settings,
-            watchHistory = watchHistory,
-            continueWatching = continueWatching,
-            favorites = favorites,
-            updateCheckState = updateCheckState,
-            viewModel = viewModel,
-            onOpenSideDrawer = null,
-          )
+        Column(modifier = Modifier.weight(1f).fillMaxHeight()) {
+          Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
+            PrimaryTabContent(
+              currentTab = currentTab,
+              isWideLayout = true,
+              homeState = homeState,
+              liveTvChannels = liveTvChannels,
+              isRefreshingLiveTv = isRefreshingLiveTv,
+              activeProfile = activeProfile,
+              siteProfiles = siteProfiles,
+              categoryState = categoryState,
+              searchState = searchState,
+              settings = settings,
+              watchHistory = watchHistory,
+              continueWatching = continueWatching,
+              favorites = favorites,
+              updateCheckState = updateCheckState,
+              viewModel = viewModel,
+              onOpenSideDrawer = null,
+            )
+          }
+          if (castState.isConnected) {
+            ChromecastMiniControllerBar(
+              castState = castState,
+              onTogglePlayPause = { castManager.togglePlayPause() },
+              onOpenCastPicker = openCastPicker,
+              onDisconnect = { castManager.disconnect() },
+            )
+          }
         }
       }
     } else {
@@ -462,6 +516,11 @@ fun DooTVApp(
               categories = categories,
               selectedCategoryUrl = categoryState.selectedCategory?.url,
               favoritesCount = favorites.size,
+              castState = castState,
+              onOpenCastPicker = {
+                scope.launch { drawerState.close() }
+                openCastPicker()
+              },
               onSelectTab = { tab ->
                 viewModel.selectTab(tab)
                 scope.launch { drawerState.close() }
@@ -487,44 +546,56 @@ fun DooTVApp(
           topBar = {
             CompactTopBar(
               activeProfile = activeProfile,
+              castState = castState,
+              onOpenCastPicker = openCastPicker,
               onOpenDrawer = { scope.launch { drawerState.open() } },
               onOpenProfiles = { viewModel.selectTab(PrimaryTab.PROFILES) },
             )
           },
           bottomBar = {
-            NavigationBar(
-              containerColor = ObsidianSurface,
-              contentColor = TheaterSnow,
-              windowInsets = WindowInsets.navigationBars,
-            ) {
-              COMPACT_BOTTOM_DESTINATIONS.forEach { dest ->
-                val selected = currentTab == dest.tab
-                NavigationBarItem(
-                  selected = selected,
-                  onClick = { viewModel.selectTab(dest.tab) },
-                  icon = {
-                    Icon(
-                      imageVector = if (selected) dest.selectedIcon else dest.unselectedIcon,
-                      contentDescription = stringResource(dest.labelRes),
-                    )
-                  },
-                  label = {
-                    Text(
-                      text = stringResource(dest.labelRes),
-                      maxLines = 1,
-                      overflow = TextOverflow.Ellipsis,
-                    )
-                  },
-                  colors =
-                    NavigationBarItemDefaults.colors(
-                      selectedIconColor = TheaterSnow,
-                      selectedTextColor = TheaterSnow,
-                      indicatorColor = CinemaCrimson,
-                      unselectedIconColor = TheaterSilver,
-                      unselectedTextColor = TheaterSilver,
-                    ),
-                  modifier = Modifier.testTag(dest.tag),
+            Column(modifier = Modifier.fillMaxWidth()) {
+              if (castState.isConnected) {
+                ChromecastMiniControllerBar(
+                  castState = castState,
+                  onTogglePlayPause = { castManager.togglePlayPause() },
+                  onOpenCastPicker = openCastPicker,
+                  onDisconnect = { castManager.disconnect() },
                 )
+              }
+              NavigationBar(
+                containerColor = ObsidianSurface,
+                contentColor = TheaterSnow,
+                windowInsets = WindowInsets.navigationBars,
+              ) {
+                COMPACT_BOTTOM_DESTINATIONS.forEach { dest ->
+                  val selected = currentTab == dest.tab
+                  NavigationBarItem(
+                    selected = selected,
+                    onClick = { viewModel.selectTab(dest.tab) },
+                    icon = {
+                      Icon(
+                        imageVector = if (selected) dest.selectedIcon else dest.unselectedIcon,
+                        contentDescription = stringResource(dest.labelRes),
+                      )
+                    },
+                    label = {
+                      Text(
+                        text = stringResource(dest.labelRes),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                      )
+                    },
+                    colors =
+                      NavigationBarItemDefaults.colors(
+                        selectedIconColor = TheaterSnow,
+                        selectedTextColor = TheaterSnow,
+                        indicatorColor = CinemaCrimson,
+                        unselectedIconColor = TheaterSilver,
+                        unselectedTextColor = TheaterSilver,
+                      ),
+                    modifier = Modifier.testTag(dest.tag),
+                  )
+                }
               }
             }
           },
@@ -558,6 +629,8 @@ fun DooTVApp(
 @Composable
 private fun CompactTopBar(
   activeProfile: SiteProfileEntity?,
+  castState: CastUiState,
+  onOpenCastPicker: () -> Unit,
   onOpenDrawer: () -> Unit,
   onOpenProfiles: () -> Unit,
 ) {
@@ -594,42 +667,61 @@ private fun CompactTopBar(
           style = MaterialTheme.typography.titleMedium,
           color = TheaterSnow,
           fontWeight = FontWeight.Bold,
+          maxLines = 1,
         )
       }
 
-      val pillInteraction = remember { MutableInteractionSource() }
-      val isPillFocused by pillInteraction.collectIsFocusedAsState()
-      Surface(
-        onClick = onOpenProfiles,
-        interactionSource = pillInteraction,
-        shape = RoundedCornerShape(50),
-        color = ObsidianCard,
-        border =
-          BorderStroke(
-            width = if (isPillFocused) 2.dp else 1.dp,
-            color = if (isPillFocused) FocusRingWhite else Color.White.copy(alpha = 0.14f),
-          ),
-        modifier = Modifier.height(48.dp).testTag("compact_profile_pill"),
+      Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
       ) {
-        Row(
-          modifier = Modifier.padding(horizontal = 12.dp),
-          verticalAlignment = Alignment.CenterVertically,
-          horizontalArrangement = Arrangement.spacedBy(6.dp),
+        if (castState.isCastSupported) {
+          CinemaRemoteIconButton(
+            icon = if (castState.isConnected) Icons.Rounded.CastConnected else Icons.Rounded.Cast,
+            contentDescription =
+              if (castState.isConnected) "กำลังเชื่อมต่อ ${castState.connectedDeviceName}"
+              else "ส่งภาพขึ้นทีวี (Chromecast)",
+            containerColor = if (castState.isConnected) EmeraldLive.copy(alpha = 0.24f) else ObsidianCard,
+            iconTint = if (castState.isConnected) EmeraldLive else TheaterSnow,
+            onClick = onOpenCastPicker,
+            modifier = Modifier.testTag("compact_cast_button"),
+          )
+        }
+
+        val pillInteraction = remember { MutableInteractionSource() }
+        val isPillFocused by pillInteraction.collectIsFocusedAsState()
+        Surface(
+          onClick = onOpenProfiles,
+          interactionSource = pillInteraction,
+          shape = RoundedCornerShape(50),
+          color = ObsidianCard,
+          border =
+            BorderStroke(
+              width = if (isPillFocused) 2.dp else 1.dp,
+              color = if (isPillFocused) FocusRingWhite else Color.White.copy(alpha = 0.14f),
+            ),
+          modifier = Modifier.height(48.dp).testTag("compact_profile_pill"),
         ) {
-          Box(modifier = Modifier.size(8.dp).clip(CircleShape).background(EmeraldLive))
-          Text(
-            text = activeProfile?.name ?: "037-HDDMovies",
-            style = MaterialTheme.typography.labelMedium,
-            color = TheaterSnow,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-          )
-          Icon(
-            imageVector = Icons.Rounded.ChevronRight,
-            contentDescription = null,
-            tint = TheaterSilver,
-            modifier = Modifier.size(16.dp),
-          )
+          Row(
+            modifier = Modifier.padding(horizontal = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+          ) {
+            Box(modifier = Modifier.size(8.dp).clip(CircleShape).background(EmeraldLive))
+            Text(
+              text = activeProfile?.name ?: "037-HDDMovies",
+              style = MaterialTheme.typography.labelMedium,
+              color = TheaterSnow,
+              maxLines = 1,
+              overflow = TextOverflow.Ellipsis,
+            )
+            Icon(
+              imageVector = Icons.Rounded.ChevronRight,
+              contentDescription = null,
+              tint = TheaterSilver,
+              modifier = Modifier.size(16.dp),
+            )
+          }
         }
       }
     }
@@ -643,6 +735,8 @@ private fun DooTVSidePanel(
   categories: List<SiteCategory>,
   selectedCategoryUrl: String?,
   favoritesCount: Int,
+  castState: CastUiState,
+  onOpenCastPicker: () -> Unit,
   onSelectTab: (PrimaryTab) -> Unit,
   onSelectCategory: (SiteCategory) -> Unit,
   onOpenProfiles: () -> Unit,
@@ -743,6 +837,60 @@ private fun DooTVSidePanel(
             tint = TheaterSilver,
             modifier = Modifier.size(18.dp),
           )
+        }
+      }
+    }
+
+    // Chromecast Quick-Connect Button in Side Panel
+    if (castState.isCastSupported) {
+      item(key = "side_cast_button") {
+        val castInteraction = remember { MutableInteractionSource() }
+        val isCastFocused by castInteraction.collectIsFocusedAsState()
+        Surface(
+          onClick = onOpenCastPicker,
+          interactionSource = castInteraction,
+          shape = RoundedCornerShape(12.dp),
+          color =
+            when {
+              castState.isConnected -> EmeraldLive.copy(alpha = 0.18f)
+              isCastFocused -> ObsidianCard
+              else -> ObsidianVoid.copy(alpha = 0.65f)
+            },
+          border =
+            BorderStroke(
+              width = if (isCastFocused) 2.dp else 1.dp,
+              color =
+                when {
+                  isCastFocused -> FocusRingWhite
+                  castState.isConnected -> EmeraldLive.copy(alpha = 0.65f)
+                  else -> Color.White.copy(alpha = 0.12f)
+                },
+            ),
+          modifier = Modifier.fillMaxWidth().height(48.dp).testTag("side_cast_button"),
+        ) {
+          Row(
+            modifier = Modifier.fillMaxSize().padding(horizontal = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+          ) {
+            Icon(
+              imageVector = if (castState.isConnected) Icons.Rounded.CastConnected else Icons.Rounded.Cast,
+              contentDescription = "ส่งภาพขึ้นทีวี (Chromecast)",
+              tint = if (castState.isConnected) EmeraldLive else ProjectorGold,
+              modifier = Modifier.size(20.dp),
+            )
+            Text(
+              text =
+                if (castState.isConnected) castState.connectedDeviceName
+                else "Chromecast ขึ้นทีวี",
+              style = MaterialTheme.typography.labelLarge,
+              color = if (castState.isConnected) EmeraldLive else TheaterSnow,
+              fontWeight = FontWeight.SemiBold,
+              maxLines = 1,
+              overflow = TextOverflow.Ellipsis,
+              modifier = Modifier.weight(1f),
+            )
+          }
         }
       }
     }
