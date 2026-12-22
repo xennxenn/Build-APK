@@ -79,18 +79,8 @@ class CineBeamRepository(
     siteProfileDao.deleteCustomProfile(profileId)
   }
 
-  suspend fun replaceCustomProfilesFromCloud(cloudProfiles: List<SiteProfileEntity>) {
-    siteProfileDao.deleteAllCustomProfiles()
-    if (cloudProfiles.isNotEmpty()) {
-      siteProfileDao.upsertAll(cloudProfiles)
-    }
-  }
-
-  suspend fun replaceWatchHistoryFromCloud(cloudHistory: List<WatchHistoryEntity>) {
-    watchHistoryDao.deleteAll()
-    if (cloudHistory.isNotEmpty()) {
-      watchHistoryDao.upsertAll(cloudHistory)
-    }
+  suspend fun purgeLiveTvFromWatchHistory() {
+    watchHistoryDao.deleteLiveTvHistory()
   }
 
   fun observeHistoryItem(movieUrl: String): Flow<WatchHistoryEntity?> =
@@ -142,7 +132,11 @@ class CineBeamRepository(
     sourceUrl: String,
     positionMs: Long,
     durationMs: Long,
-  ): WatchHistoryEntity {
+  ): WatchHistoryEntity? {
+    // Digital / Live TV channels must never be stored in Watch History
+    if (movieUrl.startsWith("livetv://", ignoreCase = true)) {
+      return null
+    }
     val existing = watchHistoryDao.getByUrl(movieUrl)
     val entity =
       WatchHistoryEntity(

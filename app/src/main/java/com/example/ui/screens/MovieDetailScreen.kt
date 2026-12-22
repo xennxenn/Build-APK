@@ -27,6 +27,7 @@ import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.ClosedCaption
 import androidx.compose.material.icons.rounded.Favorite
 import androidx.compose.material.icons.rounded.FavoriteBorder
+import androidx.compose.material.icons.rounded.LockOpen
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.RecordVoiceOver
 import androidx.compose.material.icons.rounded.Refresh
@@ -81,6 +82,7 @@ fun MovieDetailScreen(
   onBack: () -> Unit,
   onSelectTrack: (AudioTrack) -> Unit,
   onPlaySource: (MovieDetail, VideoServerSource, Long) -> Unit,
+  onOpenWebUnlock: (MovieDetail, AudioTrack) -> Unit,
   onToggleFavorite: (MovieDetail) -> Unit,
   onRelatedMovieClick: (MovieItem) -> Unit,
   onRetry: () -> Unit,
@@ -314,7 +316,7 @@ fun MovieDetailScreen(
             }
           }
 
-          // Episodes / Servers Grid
+          // Episodes / Servers Grid + Direct Web Unlocker for JS-gated / Locked Episodes
           if (trackSources.isNotEmpty()) {
             item {
               Column(
@@ -322,16 +324,30 @@ fun MovieDetailScreen(
                 verticalArrangement = Arrangement.spacedBy(12.dp),
               ) {
                 val hasEpisodes = trackSources.any { it.episodeLabel != "เต็มเรื่อง" }
-                Text(
-                  text =
-                    if (hasEpisodes) {
-                      "${stringResource(R.string.detail_select_episode)} (${trackSources.size})"
-                    } else {
-                      "${stringResource(R.string.detail_select_server)} (${trackSources.size})"
-                    },
-                  style = MaterialTheme.typography.titleLarge,
-                  color = TheaterSnow,
-                )
+                Row(
+                  modifier = Modifier.fillMaxWidth(),
+                  horizontalArrangement = Arrangement.SpaceBetween,
+                  verticalAlignment = Alignment.CenterVertically,
+                ) {
+                  Text(
+                    text =
+                      if (hasEpisodes) {
+                        "${stringResource(R.string.detail_select_episode)} (${trackSources.size})"
+                      } else {
+                        "${stringResource(R.string.detail_select_server)} (${trackSources.size})"
+                      },
+                    style = MaterialTheme.typography.titleLarge,
+                    color = TheaterSnow,
+                    modifier = Modifier.weight(1f),
+                  )
+                  CinemaActionButton(
+                    text = "ปลดล็อค / เลือกตอนจากหน้าเว็บ",
+                    icon = Icons.Rounded.LockOpen,
+                    primary = false,
+                    onClick = { onOpenWebUnlock(detail, activeTrack) },
+                    modifier = Modifier.testTag("detail_web_unlock_button"),
+                  )
+                }
 
                 FlowRow(
                   horizontalArrangement = Arrangement.spacedBy(10.dp),

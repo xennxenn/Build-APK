@@ -199,6 +199,7 @@ class CineBeamViewModel(
   init {
     viewModelScope.launch {
       repository.ensureDefaultProfilesSeeded()
+      repository.purgeLiveTvFromWatchHistory()
       val localSettings = repository.settingsFlow.first()
       refreshHomeCatalog(customBaseUrl = localSettings.baseUrl, forceRefresh = false)
     }
@@ -381,21 +382,6 @@ class CineBeamViewModel(
               errorMessage = null,
             )
           }
-
-          // Record live TV watch in cloud & local history so Admin & user see it
-          repository.recordWatchProgress(
-            movieUrl = activeDetail.url,
-            title = activeDetail.title,
-            thumbnailUrl = activeChannel.logoUrl,
-            backdropUrl = activeChannel.logoUrl,
-            categoryName = "ทีวีดิจิตอลไทย",
-            quality = "LIVE TV",
-            audioTrack = AudioTrack.THAI_DUB,
-            episodeLabel = "ช่อง ${activeChannel.number} • สด",
-            sourceUrl = liveUrl,
-            positionMs = 0L,
-            durationMs = 0L,
-          )
         } else {
           val online = NetworkStatusHelper.isNetworkAvailable(getApplication())
           val msg =
@@ -962,29 +948,64 @@ class CineBeamViewModel(
     )
   }
 
+  fun openWebUnlockForDetail(detail: MovieDetail, selectedTrack: AudioTrack) {
+    val fallbackSource =
+      VideoServerSource(
+        id = "web_unlock_${detail.url.hashCode()}",
+        label = "ปลดล็อคผ่านหน้าเว็บ",
+        audioTrack = selectedTrack,
+        episodeLabel = "เลือกตอนจากหน้าเว็บ",
+        embedOrPageUrl = detail.url,
+        refererUrl = detail.url,
+      )
+    streamJob?.cancel()
+    _playerSession.value =
+      PlayerSession(
+        detail = detail,
+        currentSource = fallbackSource,
+        selectedTrack = selectedTrack,
+        resumePositionMs = 0L,
+        resolvedStream =
+          ResolvedStream(
+            streamUrl = detail.url,
+            isDirectMedia = false,
+            isHls = false,
+            headers = mapOf("User-Agent" to SiteScraperService.DESKTOP_USER_AGENT, "Referer" to detail.url),
+            sourceLabel = "ปลดล็อคผ่านหน้าเว็บ",
+          ),
+        isResolving = false,
+        errorMessage = null,
+        forceEmbedMode = true,
+        isLiveTv = false,
+      )
+  }
+
   fun savePlaybackProgress(positionMs: Long, durationMs: Long) {
     val session = _playerSession.value ?: return
+    if (session.isLiveTv || session.detail.url.startsWith("livetv://", ignoreCase = true)) {
+      return
+    }
     _playerSession.update { it?.copy(resumePositionMs = positionMs) }
     viewModelScope.launch {
-      val saved =
-        repository.recordWatchProgress(
-          movieUrl = session.detail.url,
-          title = session.detail.title,
-          thumbnailUrl = session.detail.thumbnailUrl,
-          backdropUrl = session.detail.backdropUrl,
-          categoryName = session.detail.genres.firstOrNull().orEmpty(),
-          quality = session.detail.quality,
-          audioTrack = session.currentSource.audioTrack,
-          episodeLabel = session.currentSource.episodeLabel,
-          sourceUrl = session.currentSource.embedOrPageUrl,
-          positionMs = positionMs,
-          durationMs = durationMs,
-        )
+      repository.recordWatchProgress(
+        movieUrl = session.detail.url,
+        title = session.detail.title,
+        thumbnailUrl = session.detail.thumbnailUrl,
+        backdropUrl = session.detail.backdropUrl,
+        categoryName = session.detail.genres.firstOrNull().orEmpty(),
+        quality = session.detail.quality,
+        audioTrack = session.currentSource.audioTrack,
+        episodeLabel = session.currentSource.episodeLabel,
+        sourceUrl = session.currentSource.embedOrPageUrl,
+        positionMs = positionMs,
+        durationMs = durationMs,
+      )
     }
   }
 
   fun closePlayer(finalPositionMs: Long, finalDurationMs: Long) {
-    if (finalPositionMs > 0L) {
+    val current = _playerSession.value
+    if (finalPositionMs > 0L && current != null && !current.isLiveTv) {
       savePlaybackProgress(finalPositionMs, finalDurationMs)
     }
     streamJob?.cancel()

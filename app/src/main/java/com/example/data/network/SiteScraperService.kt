@@ -47,6 +47,7 @@ class SiteScraperService(cacheDir: File? = null) {
   companion object {
     const val DESKTOP_USER_AGENT =
       "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+    private const val ZERO_EPISODE_SENTINEL = "__ZERO_EP__"
 
     private val M3U8_OR_MP4_REGEX =
       Regex("""(?:https?://|//)[^\s"'<>\\)]+?\.(?:m3u8|mp4)(?:\?[^\s"'<>\\)]*)?""", RegexOption.IGNORE_CASE)
@@ -516,13 +517,44 @@ class SiteScraperService(cacheDir: File? = null) {
 
       val queue = ArrayDeque<Pair<String, String>>()
       val visited = mutableSetOf<String>()
-      // If source is a ticket redirector with a Base64-encoded target= embed (e.g. 037-HDDMovies),
-      // try the decoded embed URL directly first to avoid flaky 502 redirectors, while keeping original as backup.
-      val directTicketTarget = extractDecodedTicketTarget(source.embedOrPageUrl)
-      if (directTicketTarget != null) {
-        queue.addLast(directTicketTarget to source.refererUrl)
+
+      // 0a. Synthetic HaLimMovies AJAX episode marker (e.g. ?__dootv_halim_post=123&__dootv_halim_ep=1&__dootv_halim_srv=1)
+      if (source.embedOrPageUrl.contains("__dootv_halim_post=")) {
+        val halimResolved = tryResolveSyntheticHalimSource(source.embedOrPageUrl, source.refererUrl)
+        if (halimResolved != null) {
+          if (AdBlocker.isLikelyVideoStream(halimResolved)) {
+            val verifiedHeaders = verifyAndRefineStreamHeaders(halimResolved, defaultHeaders)
+            if (verifiedHeaders != null) {
+              return@withContext ResolvedStream(
+                streamUrl = halimResolved,
+                isDirectMedia = true,
+                isHls = AdBlocker.isHlsUrl(halimResolved),
+                headers = verifiedHeaders,
+                sourceLabel = source.label,
+              ).also { streamCache.put(cacheKey, it) }
+            }
+          }
+          queue.addLast(halimResolved to source.refererUrl)
+        }
+        val cleanFallback = stripSyntheticDooTvParams(source.embedOrPageUrl)
+        if (cleanFallback.isNotBlank()) queue.addLast(cleanFallback to source.refererUrl)
+      } else if (source.embedOrPageUrl.contains("__dootv_doo_post=")) {
+        // 0b. Synthetic DooPlay AJAX player option marker
+        val dooResolved = tryResolveSyntheticDooPlaySource(source.embedOrPageUrl, source.refererUrl)
+        if (dooResolved != null) {
+          queue.addLast(dooResolved to source.refererUrl)
+        }
+        val cleanFallback = stripSyntheticDooTvParams(source.embedOrPageUrl)
+        if (cleanFallback.isNotBlank()) queue.addLast(cleanFallback to source.refererUrl)
+      } else {
+        // If source is a ticket redirector with a Base64-encoded target= embed (e.g. 037-HDDMovies),
+        // try the decoded embed URL directly first to avoid flaky 502 redirectors, while keeping original as backup.
+        val directTicketTarget = extractDecodedTicketTarget(source.embedOrPageUrl)
+        if (directTicketTarget != null) {
+          queue.addLast(directTicketTarget to source.refererUrl)
+        }
+        queue.addLast(source.embedOrPageUrl to source.refererUrl)
       }
-      queue.addLast(source.embedOrPageUrl to source.refererUrl)
 
       var deepestCleanEmbedUrl: String? = null
       var deepestEmbedReferer = source.refererUrl
@@ -887,9 +919,8 @@ class SiteScraperService(cacheDir: File? = null) {
   }
 
   private fun extractDecodedTicketTarget(url: String): String? {
-    if (!url.contains("target=", ignoreCase = true)) return null
     val rawTarget =
-      Regex("""[?&]target=([^&#]+)""", RegexOption.IGNORE_CASE)
+      Regex("""[?&](?:target|url|link|go|embed)=([^&#]+)""", RegexOption.IGNORE_CASE)
         .find(url)
         ?.groupValues
         ?.getOrNull(1)
@@ -905,6 +936,130 @@ class SiteScraperService(cacheDir: File? = null) {
         SafeUrlValidator.isSafeExternalUrl(it) &&
         !AdBlocker.isAdUrl(it)
     }
+  }
+
+  private fun extractQueryParam(url: String, key: String): String? {
+    val match = Regex("""[?&]${Regex.escape(key)}=([^&#]+)""").find(url) ?: return null
+    return runCatching { URLDecoder.decode(match.groupValues[1], "UTF-8") }
+      .getOrDefault(match.groupValues[1])
+      .trim()
+      .takeIf { it.isNotBlank() }
+  }
+
+  private fun stripSyntheticDooTvParams(url: String): String {
+    val qIdx = url.indexOf('?')
+    if (qIdx < 0) return url
+    val base = url.substring(0, qIdx)
+    val rest = url.substring(qIdx + 1)
+    val kept =
+      rest.split('&')
+        .filter { part -> part.isNotBlank() && !part.startsWith("__dootv_") }
+    return if (kept.isEmpty()) base else "$base?${kept.joinToString("&")}"
+  }
+
+  private fun tryResolveSyntheticHalimSource(syntheticUrl: String, referer: String): String? {
+    val pageUrl = stripSyntheticDooTvParams(syntheticUrl).ifBlank { referer }
+    val postId = extractQueryParam(syntheticUrl, "__dootv_halim_post") ?: return null
+    val episode = extractQueryParam(syntheticUrl, "__dootv_halim_ep") ?: "1"
+    val server = extractQueryParam(syntheticUrl, "__dootv_halim_srv") ?: "1"
+    val nonce = extractQueryParam(syntheticUrl, "__dootv_halim_nonce").orEmpty()
+    val customEndpoint = extractQueryParam(syntheticUrl, "__dootv_halim_endpoint")
+    val siteRoot = extractSiteRoot(pageUrl)
+
+    val endpoints =
+      buildList {
+        if (!customEndpoint.isNullOrBlank() && SafeUrlValidator.isSafeExternalUrl(customEndpoint)) {
+          add(customEndpoint)
+        }
+        add("${siteRoot}wp-admin/admin-ajax.php")
+      }.distinct()
+
+    for (endpoint in endpoints) {
+      if (!SafeUrlValidator.isSafeExternalUrl(endpoint)) continue
+      val resolved =
+        runCatching {
+          val formBuilder =
+            FormBody.Builder()
+              .add("action", "halim_ajax_player")
+              .add("episode", episode)
+              .add("server", server)
+              .add("postid", postId)
+          if (nonce.isNotBlank()) formBuilder.add("nonce", nonce)
+          val req =
+            Request.Builder()
+              .url(endpoint)
+              .post(formBuilder.build())
+              .header("User-Agent", activeUserAgent())
+              .header("Referer", pageUrl)
+              .header("Origin", extractSiteOrigin(pageUrl))
+              .header("X-Requested-With", "XMLHttpRequest")
+              .header("Sec-Fetch-Dest", "empty")
+              .header("Sec-Fetch-Mode", "cors")
+              .header("Sec-Fetch-Site", "same-origin")
+              .build()
+          okHttpClient.newCall(req).execute().use { resp ->
+            if (!resp.isSuccessful) return@use null
+            val text = resp.body?.string().orEmpty()
+            scanHtmlForDirectStream(text, pageUrl) ?: extractEmbedUrlFromAjaxResponse(text, pageUrl)
+          }
+        }.getOrNull()
+      if (resolved != null) return resolved
+    }
+    return null
+  }
+
+  private fun tryResolveSyntheticDooPlaySource(syntheticUrl: String, referer: String): String? {
+    val pageUrl = stripSyntheticDooTvParams(syntheticUrl).ifBlank { referer }
+    val postId = extractQueryParam(syntheticUrl, "__dootv_doo_post") ?: return null
+    val nume = extractQueryParam(syntheticUrl, "__dootv_doo_nume") ?: "1"
+    val type = extractQueryParam(syntheticUrl, "__dootv_doo_type") ?: "movie"
+    val siteRoot = extractSiteRoot(pageUrl)
+
+    // 1. DooPlay v2 REST endpoint
+    val restUrl = "${siteRoot}wp-json/dooplayer/v2/$postId/$type/$nume"
+    if (SafeUrlValidator.isSafeExternalUrl(restUrl)) {
+      val fromRest =
+        runCatching {
+          val req =
+            Request.Builder()
+              .url(restUrl)
+              .header("User-Agent", activeUserAgent())
+              .header("Referer", pageUrl)
+              .build()
+          okHttpClient.newCall(req).execute().use { resp ->
+            if (!resp.isSuccessful) return@use null
+            extractEmbedUrlFromAjaxResponse(resp.body?.string().orEmpty(), pageUrl)
+          }
+        }.getOrNull()
+      if (fromRest != null) return fromRest
+    }
+
+    // 2. Legacy admin-ajax.php
+    val ajaxUrl = "${siteRoot}wp-admin/admin-ajax.php"
+    if (SafeUrlValidator.isSafeExternalUrl(ajaxUrl)) {
+      return runCatching {
+        val body =
+          FormBody.Builder()
+            .add("action", "doo_player_ajax")
+            .add("post", postId)
+            .add("nume", nume)
+            .add("type", type)
+            .build()
+        val req =
+          Request.Builder()
+            .url(ajaxUrl)
+            .post(body)
+            .header("User-Agent", activeUserAgent())
+            .header("Referer", pageUrl)
+            .header("X-Requested-With", "XMLHttpRequest")
+            .build()
+        okHttpClient.newCall(req).execute().use { resp ->
+          if (!resp.isSuccessful) return@use null
+          extractEmbedUrlFromAjaxResponse(resp.body?.string().orEmpty(), pageUrl)
+        }
+      }.getOrNull()
+    }
+    return null
   }
 
   private fun decodeBase64Flexible(input: String): String? {
@@ -1851,14 +2006,15 @@ class SiteScraperService(cacheDir: File? = null) {
       ) {
         return
       }
-      val dedupeKey = "${track.name}|$episodeLabel|$resolved|${directUrl.orEmpty()}"
+      val normalizedEp = normalizeEpisodeLabel(episodeLabel)
+      val dedupeKey = "${track.name}|$normalizedEp|$resolved|${directUrl.orEmpty()}"
       if (!seenUrls.add(dedupeKey)) return
       sources.add(
         VideoServerSource(
           id = dedupeKey.hashCode().toString(),
           label = label.ifBlank { "เซิร์ฟเวอร์หลัก" },
           audioTrack = track,
-          episodeLabel = episodeLabel.ifBlank { "เต็มเรื่อง" },
+          episodeLabel = normalizedEp,
           embedOrPageUrl = resolved,
           directStreamUrl = directUrl,
           refererUrl = cleanPageUrl,
@@ -1869,39 +2025,164 @@ class SiteScraperService(cacheDir: File? = null) {
     val rawPageHtml = doc.html()
     val unescapedPageHtml = rawPageHtml.replace("\\/", "/").replace("\\\"", "\"")
 
-    // 0. Parse escaped JS <option value="https://.../index.m3u8">EP 1</option> episode lists (IDNStart & JWPlayer themes)
-    val optionEpisodeRegex =
-      Regex("""<option[^>]+value=["'](https?://[^"']+\.(?:m3u8|mp4)[^"']*)["'][^>]*>([^<]{1,40})</option>""", RegexOption.IGNORE_CASE)
-    for (match in optionEpisodeRegex.findAll(unescapedPageHtml)) {
-      val streamUrl = match.groupValues[1].replace("&amp;", "&").trim()
-      val epTitle = match.groupValues[2].trim().ifBlank { "เต็มเรื่อง" }
-      if (SafeUrlValidator.isSafeExternalUrl(streamUrl) && !AdBlocker.isAdUrl(streamUrl)) {
-        addSource(
-          label = "สตรีมตรง ($epTitle)",
-          track = defaultTrack,
-          episodeLabel = epTitle,
-          url = streamUrl,
-          directUrl = streamUrl,
-        )
+    // Detect primary playable target embedded directly on THIS page (often Episode 1 on series pages!)
+    val directOnPage = scanHtmlForDirectStream(rawPageHtml, cleanPageUrl)
+    val rankedIframes = extractRankedVideoIframes(doc, cleanPageUrl)
+    val scriptEmbedUrl = scanHtmlForEmbedIframeUrl(rawPageHtml, cleanPageUrl)
+    val currentPagePrimaryPlayUrl: String =
+      directOnPage
+        ?: rankedIframes.firstOrNull()?.second
+        ?: scriptEmbedUrl
+        ?: cleanPageUrl
+
+    // 0a. Parse <option value="..."> inside <select> dropdowns (both DOM and JS-escaped HTML!)
+    // Supports direct .m3u8/.mp4, embed iframe URLs, AND episode page URLs.
+    val escapedOptionRegex =
+      Regex("""<option[^>]+value=["']([^"']{4,})["'][^>]*>([^<]{1,64})</option>""", RegexOption.IGNORE_CASE)
+    for (match in escapedOptionRegex.findAll(unescapedPageHtml)) {
+      val rawVal = match.groupValues[1].replace("&amp;", "&").trim()
+      val optText = match.groupValues[2].trim()
+      if (optText.isBlank() || isExcludedNavText(optText)) continue
+      if (optText.contains("เลือก", ignoreCase = true) && extractEpisodeNumber(optText) == null) continue
+      val decodedVal = decodePossibleBase64Url(rawVal) ?: rawVal
+      val looksLikeUrl =
+        decodedVal.startsWith("http://", ignoreCase = true) ||
+          decodedVal.startsWith("https://", ignoreCase = true) ||
+          decodedVal.startsWith("//") ||
+          decodedVal.startsWith("/")
+      if (!looksLikeUrl) continue
+      val resolvedOpt = SafeUrlValidator.resolveUrl(cleanPageUrl, decodedVal) ?: continue
+      if (!SafeUrlValidator.isSafeExternalUrl(resolvedOpt) || AdBlocker.isAdUrl(resolvedOpt)) continue
+      val isDirect = AdBlocker.isLikelyVideoStream(resolvedOpt)
+      val epLabel = detectEpisodeLabelFromText(optText, resolvedOpt) ?: optText
+      addSource(
+        label = if (isDirect) "สตรีมตรง ($epLabel)" else optText,
+        track = detectTrackWithFallback(optText, defaultTrack),
+        episodeLabel = epLabel,
+        url = resolvedOpt,
+        directUrl = if (isDirect) resolvedOpt else null,
+      )
+    }
+
+    // 0b. HaLimMovies 5.x AJAX episode buttons (<span class="halim-btn" data-post-id="..." data-episode="1" data-server="1">)
+    val halimCfgJson =
+      Regex("""halim_cfg\s*=\s*(\{[^\r\n]+\})""").find(rawPageHtml)?.groupValues?.get(1).orEmpty()
+    val halimNonce =
+      doc.selectFirst("body")?.attr("data-nonce").orEmpty().trim()
+        .ifBlank {
+          Regex("""ajax_player\s*=\s*\{[^}]*"nonce"\s*:\s*"([^"]+)"""").find(rawPageHtml)?.groupValues?.get(1).orEmpty()
+        }
+    val halimEndpoint =
+      extractJsonStringField(halimCfgJson, "player_url")
+        ?: extractJsonStringField(halimCfgJson, "ajax_url")
+        ?: Regex("""ajax_player\s*=\s*\{[^}]*"url"\s*:\s*"([^"]+)"""").find(rawPageHtml)?.groupValues?.get(1)
+          ?.replace("\\/", "/")
+    val halimButtons =
+      doc.select("span.halim-btn[data-post-id], [data-post-id][data-episode], [data-postid][data-episode], .halim-btn[data-postid]")
+    val validHalimButtons =
+      halimButtons.filter { btn ->
+        !isInsideExcludedSection(btn) &&
+          btn.attr("data-post-id").ifBlank { btn.attr("data-postid") }.trim().isNotBlank() &&
+          btn.attr("data-episode").trim().ifBlank { btn.text().trim() }.isNotBlank()
       }
+    val distinctHalimEpVals =
+      validHalimButtons
+        .map { it.attr("data-episode").trim().ifBlank { it.text().trim() } }
+        .distinct()
+    val hasZeroHalimEp = distinctHalimEpVals.any { it.toIntOrNull() == 0 }
+    val hasOneHalimEp = distinctHalimEpVals.any { it.toIntOrNull() == 1 }
+    val isHalimZeroBasedSeries =
+      distinctHalimEpVals.size >= 2 &&
+        hasZeroHalimEp &&
+        hasOneHalimEp &&
+        validHalimButtons.none { btn ->
+          val rawEp = btn.attr("data-episode").trim().toIntOrNull()
+          val textEp = extractEpisodeNumber(btn.text().trim())
+          rawEp == 0 && textEp != null && textEp >= 1
+        }
+
+    for (btn in validHalimButtons) {
+      val postId = btn.attr("data-post-id").ifBlank { btn.attr("data-postid") }.trim()
+      val epVal = btn.attr("data-episode").trim().ifBlank { btn.text().trim() }
+      val srvVal = btn.attr("data-server").trim().ifBlank { "1" }
+      val rawBtnText = btn.text().trim()
+      val parentServerTitle =
+        btn.parents().firstOrNull {
+          it.hasClass("halim-server") || it.hasClass("server-group") || it.id().contains("server", ignoreCase = true)
+        }?.selectFirst(".halim-server-name, .server-name, h3, h4")?.text().orEmpty()
+      val track = detectTrackWithFallback("$parentServerTitle ${btn.attr("title")} $rawBtnText", defaultTrack)
+      val sep = if (cleanPageUrl.contains("?")) "&" else "?"
+      val epParam = URLEncoder.encode(epVal, "UTF-8")
+      val srvParam = URLEncoder.encode(srvVal, "UTF-8")
+      val postParam = URLEncoder.encode(postId, "UTF-8")
+      val nonceParam = if (halimNonce.isNotBlank()) "&__dootv_halim_nonce=${URLEncoder.encode(halimNonce, "UTF-8")}" else ""
+      val endpointParam =
+        if (!halimEndpoint.isNullOrBlank()) "&__dootv_halim_endpoint=${URLEncoder.encode(halimEndpoint, "UTF-8")}" else ""
+      val syntheticUrl =
+        "${cleanPageUrl}${sep}__dootv_halim_post=$postParam&__dootv_halim_ep=$epParam&__dootv_halim_srv=$srvParam$nonceParam$endpointParam"
+      val epNumFromAttr = epVal.toIntOrNull()
+      val epLabel =
+        detectEpisodeLabelFromText(rawBtnText, "")
+          ?: when {
+            distinctHalimEpVals.size <= 1 && (epNumFromAttr == null || epNumFromAttr <= 0) -> "เต็มเรื่อง"
+            epNumFromAttr != null && isHalimZeroBasedSeries -> "EP ${epNumFromAttr + 1}"
+            epNumFromAttr == 0 -> "EP 1"
+            epNumFromAttr != null && epNumFromAttr >= 1 -> "EP $epNumFromAttr"
+            else -> "เต็มเรื่อง"
+          }
+      addSource(
+        label = if (parentServerTitle.isNotBlank()) "$epLabel ($parentServerTitle)" else epLabel,
+        track = track,
+        episodeLabel = epLabel,
+        url = syntheticUrl,
+      )
+    }
+
+    // 0c. DooPlay AJAX player options ([data-post][data-nume])
+    val dooOptions = doc.select("[data-post][data-nume], .dooplay_player_option[data-post]")
+    for (opt in dooOptions) {
+      if (isInsideExcludedSection(opt)) continue
+      val postId = opt.attr("data-post").trim()
+      val nume = opt.attr("data-nume").trim()
+      val type = opt.attr("data-type").trim().ifBlank { "movie" }
+      if (postId.isBlank() || nume.isBlank() || nume.equals("trailer", ignoreCase = true)) continue
+      val optLabel = opt.selectFirst(".title, span")?.text()?.trim().orEmpty().ifBlank { opt.text().trim() }.ifBlank { "เซิร์ฟเวอร์ $nume" }
+      if (optLabel.length > 64) continue
+      val sep = if (cleanPageUrl.contains("?")) "&" else "?"
+      val syntheticUrl =
+        "${cleanPageUrl}${sep}__dootv_doo_post=${URLEncoder.encode(postId, "UTF-8")}&__dootv_doo_nume=${URLEncoder.encode(nume, "UTF-8")}&__dootv_doo_type=${URLEncoder.encode(type, "UTF-8")}"
+      val epLabel = detectEpisodeLabelFromText(optLabel, "") ?: "เต็มเรื่อง"
+      addSource(
+        label = optLabel,
+        track = detectTrackWithFallback("$optLabel ${opt.attr("class")}", defaultTrack),
+        episodeLabel = epLabel,
+        url = syntheticUrl,
+      )
+    }
+
+    // 0d. Embedded JS/JSON episode arrays inside <script> tags (unlocks JS-rendered & hidden next episodes!)
+    extractJsJsonEpisodeSources(unescapedPageHtml, cleanPageUrl, defaultTrack).forEach { jsSrc ->
+      addSource(
+        label = jsSrc.label,
+        track = jsSrc.track,
+        episodeLabel = jsSrc.episodeLabel,
+        url = jsSrc.url,
+        directUrl = jsSrc.directUrl,
+      )
     }
 
     // 1. Direct <video><source> or raw .m3u8/.mp4 in scripts on the page
-    if (sources.isEmpty()) {
-      val directOnPage = scanHtmlForDirectStream(rawPageHtml, cleanPageUrl)
-      if (directOnPage != null) {
-        addSource(
-          label = "สตรีมหลัก (HD)",
-          track = defaultTrack,
-          episodeLabel = "เต็มเรื่อง",
-          url = cleanPageUrl,
-          directUrl = directOnPage,
-        )
-      }
+    if (directOnPage != null && sources.isEmpty()) {
+      addSource(
+        label = "สตรีมหลัก (HD)",
+        track = defaultTrack,
+        episodeLabel = "เต็มเรื่อง",
+        url = cleanPageUrl,
+        directUrl = directOnPage,
+      )
     }
 
     // 2. Prioritized embedded video player <iframe> elements (strictly excluding comments/social/ads)
-    val rankedIframes = extractRankedVideoIframes(doc, cleanPageUrl)
     rankedIframes.forEachIndexed { idx, (iframe, resolved) ->
       val trackHint =
         AudioTrack.detectFromText(
@@ -1920,18 +2201,16 @@ class SiteScraperService(cacheDir: File? = null) {
       Regex("""https?://[^\s"'<>\\]+/#/embed/[A-Za-z0-9_-]{8,80}""", RegexOption.IGNORE_CASE)
     hashEmbedRegex.findAll(unescapedPageHtml).map { it.value }.distinct().forEachIndexed { idx, embedUrl ->
       if (SafeUrlValidator.isSafeExternalUrl(embedUrl) && !AdBlocker.isAdUrl(embedUrl)) {
-        val epName = if (idx == 0 && sources.none { it.embedOrPageUrl == embedUrl }) "EP ${idx + 1}" else "EP ${idx + 1}"
         addSource(
           label = "สตรีมหลัก EP ${idx + 1}",
           track = defaultTrack,
-          episodeLabel = epName,
+          episodeLabel = "EP ${idx + 1}",
           url = embedUrl,
         )
       }
     }
 
     // 3. Script-embedded player URLs (e.g., player iframes injected by JS on the page)
-    val scriptEmbedUrl = scanHtmlForEmbedIframeUrl(doc.html(), cleanPageUrl)
     if (scriptEmbedUrl != null) {
       addSource(
         label = "ตัวเล่นสตรีมหลัก",
@@ -1941,29 +2220,35 @@ class SiteScraperService(cacheDir: File? = null) {
       )
     }
 
-    // 4. Episode / Audio tabs / Server buttons (strictly excluding header, nav, footer, comments, sidebar, related)
+    // 4. Comprehensive Episode / Season / Audio Tabs / Locked-Episode & Server Scanner
     val tabAndEpSelectors =
       listOf(
-        ".halim-list-eps a[href]",
-        "#halim-list-server a[href]",
-        "a[href*='-ep-']",
-        ".episodios a[href]",
-        ".episode-list a[href]",
-        ".list-episode a[href]",
-        ".ep-list a[href]",
-        ".player-tabs a[href], .player-tabs button[data-src], .player-tabs li[data-src]",
-        ".server-list a[href], .server-list button[data-src], .servers a[href]",
-        ".nav-tabs a[href], .tab-player a[href]",
+        ".halim-list-eps a, .halim-list-eps span, .halim-list-eps li",
+        "#halim-list-server a, #halim-list-server li",
+        "a[href*='-ep-'], a[href*='/ep-'], a[href*='/ep/'], a[href*='/episode'], a[href*='?ep='], a[href*='&ep='], a[href*='episode='], a[href*='ตอนที่'], a[href*='%E0%B8%95%E0%B8%AD%E0%B8%99']",
+        ".episodios a, .episodios li a, .se-c a, .seasons a, .season-list a",
+        ".episode-list a, .episode-list button, .episode-list li, .episode-list span",
+        ".episodes-list a, .episodes-list button, .episodes-list li",
+        ".list-episode a, .list-episode button, .list-episode li, .list-episodes a",
+        ".list-ep a, .list-ep button, .list-ep li, .ep-list a, .ep-list button, .ep-list li",
+        ".movie-eps a, .series-eps a, .ep-item a, .episode-item a, .episode a, .btn-ep",
+        ".player-tabs a, .player-tabs button, .player-tabs li",
+        ".server-list a, .server-list button, .servers a, .servers button",
+        ".nav-tabs a, .tab-player a, .tab-content a[href*='ep']",
         ".movie-player a[data-src], .movie-player button[data-src], #player a[data-src], #player button[data-src]",
-        "a[data-embed], a[data-src], a[data-video], a[data-player], button[data-embed], button[data-src], button[data-video], li[data-embed], li[data-src]",
-        "a[onclick*=iframe], a[onclick*=player], button[onclick*=iframe], button[onclick*=player]",
+        "[data-embed], [data-src], [data-video], [data-player], [data-href], [data-link], [data-iframe], [data-file], [data-ep-url], [data-lock-url]",
+        "a[onclick], button[onclick], li[onclick], span[onclick]",
       ).joinToString(", ")
 
     val interactiveNodes = doc.select(tabAndEpSelectors)
     for (node in interactiveNodes) {
       if (isInsideExcludedSection(node)) continue
+      // Skip wrapper <li> if it contains an inner <a> or <button> we will also visit
+      if (node.tagName().equals("li", ignoreCase = true) && node.selectFirst("a, button") != null) {
+        continue
+      }
       val labelText = node.text().trim()
-      if (labelText.isBlank() || labelText.length > 64 || isExcludedNavText(labelText)) continue
+      if (labelText.isBlank() || labelText.length > 72 || isExcludedNavText(labelText)) continue
       if (
         labelText.contains("คอมเม้น", ignoreCase = true) ||
           labelText.contains("ความคิดเห็น", ignoreCase = true) ||
@@ -1974,64 +2259,94 @@ class SiteScraperService(cacheDir: File? = null) {
         continue
       }
 
-      val onclickUrl = extractUrlFromOnclick(node.attr("onclick"))
+      val onclickUrl = extractUrlFromOnclick(node.attr("onclick"), cleanPageUrl)
       val rawAttrTarget =
-        node.attr("data-src").ifBlank {
-          node.attr("data-embed").ifBlank {
-            node.attr("data-video").ifBlank {
-              node.attr("data-player").ifBlank {
-                node.attr("data-url").ifBlank {
-                  onclickUrl ?: node.attr("href")
-                }
-              }
-            }
-          }
-        }.trim()
-      val rawTarget = decodePossibleBase64Url(rawAttrTarget) ?: rawAttrTarget
-      if (rawTarget.isBlank() || rawTarget.startsWith("#")) continue
-      if (AdBlocker.isCommentOrNonVideoUrl(rawTarget)) continue
-      // Ignore same-page fragment links like https://site/movie/#comments or #tab1
-      if (rawTarget.contains("#") && rawTarget.substringBefore("#").trimEnd('/') == cleanPageUrl.trimEnd('/')) {
-        continue
-      }
+        listOf(
+          node.attr("data-lock-url"),
+          node.attr("data-ep-url"),
+          node.attr("data-src"),
+          node.attr("data-embed"),
+          node.attr("data-iframe"),
+          node.attr("data-video"),
+          node.attr("data-player"),
+          node.attr("data-file"),
+          node.attr("data-href"),
+          node.attr("data-link"),
+          node.attr("data-url"),
+          onclickUrl.orEmpty(),
+          node.attr("href"),
+        ).firstOrNull { it.isNotBlank() }.orEmpty().trim()
+
+      val unwrappedTarget =
+        (decodePossibleBase64Url(rawAttrTarget) ?: rawAttrTarget)
+          .let { extractDecodedTicketTarget(it) ?: it }
 
       val parentContext =
-        (node.parent()?.parent()?.selectFirst("h3, h4, .server-name, .halim-server-name, .tab-title")?.text().orEmpty() +
+        (node.parents().take(3).mapNotNull { p ->
+          p.selectFirst("h3, h4, .server-name, .halim-server-name, .tab-title, .se-t, .season-title")?.text()
+        }.firstOrNull().orEmpty() +
           " " +
           node.attr("data-lang") +
           " " +
-          node.attr("title"))
+          node.attr("title") +
+          " " +
+          node.className())
 
-      val combinedText = "$parentContext $labelText"
-      val track =
-        when {
-          combinedText.contains("พากย์ไทย", ignoreCase = true) ||
-            combinedText.contains("เสียงไทย", ignoreCase = true) ||
-            combinedText.contains("th-dub", ignoreCase = true) ||
-            combinedText.contains("thai", ignoreCase = true) -> AudioTrack.THAI_DUB
-          combinedText.contains("ซับไทย", ignoreCase = true) ||
-            combinedText.contains("บรรยายไทย", ignoreCase = true) ||
-            combinedText.contains("soundtrack", ignoreCase = true) ||
-            combinedText.contains("sub", ignoreCase = true) -> AudioTrack.THAI_SUB
-          else -> defaultTrack
+      val detectedEpLabel = detectEpisodeLabelFromText(labelText, unwrappedTarget)
+      val isZeroEpisodeText = isZeroEpisodeLabel(labelText)
+      val isInsideEpisodeContainer =
+        node.parents().take(4).any { p ->
+          val cls = "${p.id()} ${p.className()}".lowercase()
+          cls.contains("ep") || cls.contains("season") || cls.contains("se-c")
+        }
+      val looksLikeEpisodeNode =
+        detectedEpLabel != null || (isInsideEpisodeContainer && labelText.length <= 28 && !isZeroEpisodeText)
+
+      val isSelfOrPlaceholderHref =
+        unwrappedTarget.isBlank() ||
+          unwrappedTarget.startsWith("#") ||
+          unwrappedTarget.startsWith("javascript:", ignoreCase = true) ||
+          (unwrappedTarget.contains("#") &&
+            unwrappedTarget.substringBefore("#").trimEnd('/').equals(cleanPageUrl.trimEnd('/'), ignoreCase = true)) ||
+          unwrappedTarget.trimEnd('/').equals(cleanPageUrl.trimEnd('/'), ignoreCase = true)
+
+      // Skip numeric "0" badges/counters inside episode containers (e.g. <span>0</span> views/comments)
+      if (isZeroEpisodeText && isSelfOrPlaceholderHref) continue
+
+      // CRITICAL FIX FOR EPISODE 1:
+      // Many Thai series sites render Episode 1 (the currently loaded page) as <a href="#">1</a>,
+      // <span class="active">ตอนที่ 1</span>, or a link to cleanPageUrl#player.
+      // Instead of skipping it, bind it to currentPagePrimaryPlayUrl so Episode 1 is ALWAYS selectable!
+      val finalTargetUrl =
+        if (isSelfOrPlaceholderHref) {
+          if (looksLikeEpisodeNode) currentPagePrimaryPlayUrl else continue
+        } else {
+          if (AdBlocker.isCommentOrNonVideoUrl(unwrappedTarget)) continue
+          unwrappedTarget
         }
 
+      val combinedText = "$parentContext $labelText"
+      val track = detectTrackWithFallback(combinedText, defaultTrack)
       val epLabel =
-        if (
-          labelText.contains("EP", ignoreCase = true) ||
-            labelText.contains("ตอน") ||
-            labelText.all { it.isDigit() }
-        ) {
-          if (labelText.all { it.isDigit() }) "EP $labelText" else labelText
-        } else {
-          "เต็มเรื่อง"
+        detectedEpLabel
+          ?: when {
+            isZeroEpisodeText -> ZERO_EPISODE_SENTINEL
+            looksLikeEpisodeNode -> labelText
+            else -> "เต็มเรื่อง"
+          }
+      val directForNode =
+        when {
+          isSelfOrPlaceholderHref && directOnPage != null -> directOnPage
+          AdBlocker.isLikelyVideoStream(finalTargetUrl) -> finalTargetUrl
+          else -> null
         }
 
       addSource(
         label = labelText,
         track = track,
         episodeLabel = epLabel,
-        url = rawTarget,
+        url = finalTargetUrl,
+        directUrl = directForNode,
       )
     }
 
@@ -2045,7 +2360,361 @@ class SiteScraperService(cacheDir: File? = null) {
       )
     }
 
-    return sources
+    return finalizeAndSortSeriesSources(
+      rawSources = sources,
+      cleanPageUrl = cleanPageUrl,
+      currentPagePrimaryPlayUrl = currentPagePrimaryPlayUrl,
+      currentPageDirectUrl = directOnPage,
+      defaultTrack = defaultTrack,
+      pageTitle = pageTitle,
+    )
+  }
+
+  private fun detectTrackWithFallback(text: String, fallback: AudioTrack): AudioTrack {
+    return when {
+      text.contains("พากย์ไทย", ignoreCase = true) ||
+        text.contains("เสียงไทย", ignoreCase = true) ||
+        text.contains("th-dub", ignoreCase = true) ||
+        text.contains("thai dub", ignoreCase = true) -> AudioTrack.THAI_DUB
+      text.contains("ซับไทย", ignoreCase = true) ||
+        text.contains("บรรยายไทย", ignoreCase = true) ||
+        text.contains("soundtrack", ignoreCase = true) ||
+        text.contains("th-sub", ignoreCase = true) ||
+        text.contains("thai sub", ignoreCase = true) -> AudioTrack.THAI_SUB
+      else -> fallback
+    }
+  }
+
+  private fun isZeroEpisodeLabel(label: String): Boolean {
+    val clean = label.trim()
+    if (clean.isBlank()) return false
+    if (clean == ZERO_EPISODE_SENTINEL) return true
+    if (clean.matches(Regex("""^0+$"""))) return true
+    return clean.matches(
+      Regex(
+        """^(?:ตอนที่|ตอน|บทที่|ep\.?|episode|part|s\d+\s*e)\s*0+(?:\s*\([^)]*\))?$""",
+        RegexOption.IGNORE_CASE,
+      )
+    )
+  }
+
+  private fun detectEpisodeLabelFromText(labelText: String, targetUrl: String): String? {
+    val clean = labelText.trim()
+
+    if (clean.isNotBlank()) {
+      // Special / OVA episodes
+      if (
+        clean.contains("ตอนพิเศษ") ||
+          clean.equals("special", ignoreCase = true) ||
+          clean.equals("ova", ignoreCase = true)
+      ) {
+        return "ตอนพิเศษ"
+      }
+
+      // Exact positive digits like "1", "01", "12" (exclude 0, resolutions, and calendar years)
+      if (clean.matches(Regex("""^\d{1,4}$"""))) {
+        val num = clean.toIntOrNull() ?: return null
+        if (num <= 0 || num in listOf(360, 480, 720, 1080, 2160) || num in 1900..2099) {
+          return null
+        }
+        return "EP $num"
+      }
+
+      // Explicit episode keywords in Thai or English (positive episode numbers only)
+      val epRegex =
+        Regex(
+          """(?:ตอนที่|ตอน|บทที่|(?<![a-zA-Z])(?:ep\.?|episode|part|s\d+\s*e))\s*0*(\d{1,4})""",
+          RegexOption.IGNORE_CASE,
+        )
+      val textMatch = epRegex.find(clean)
+      if (textMatch != null) {
+        val num = textMatch.groupValues[1].toIntOrNull()
+        if (num != null && num >= 1) {
+          val isEnd = clean.contains("จบ") || clean.contains("end", ignoreCase = true)
+          return if (isEnd) "EP $num (จบ)" else "EP $num"
+        }
+      }
+    }
+
+    // If URL clearly carries a positive episode indicator (e.g. -ep-1, /episode-2/, ?ep=3)
+    if (targetUrl.isNotBlank()) {
+      val urlEpMatch =
+        Regex("""(?:[-/_?&]ep(?:isode)?[-_=/]?|ตอนที่[-_]?)(0*\d{1,4})(?:\b|[/?&#_-])""", RegexOption.IGNORE_CASE)
+          .find(targetUrl)
+      val urlNum = urlEpMatch?.groupValues?.getOrNull(1)?.toIntOrNull()
+      if (urlNum != null && urlNum >= 1 && clean.length <= 40) {
+        val isEnd = clean.contains("จบ") || clean.contains("end", ignoreCase = true)
+        return if (isEnd) "EP $urlNum (จบ)" else "EP $urlNum"
+      }
+    }
+
+    return null
+  }
+
+  private fun normalizeEpisodeLabel(raw: String): String {
+    val trimmed = raw.trim()
+    if (trimmed.isBlank() || trimmed == "เต็มเรื่อง") return "เต็มเรื่อง"
+    if (isZeroEpisodeLabel(trimmed)) return ZERO_EPISODE_SENTINEL
+    return detectEpisodeLabelFromText(trimmed, "") ?: trimmed
+  }
+
+  private fun extractEpisodeNumber(label: String): Int? {
+    val clean = label.trim()
+    if (clean.isBlank() || clean == "เต็มเรื่อง" || isZeroEpisodeLabel(clean)) return null
+    clean.toIntOrNull()?.let { num ->
+      return if (num >= 1) num else null
+    }
+    val match =
+      Regex("""(?:ตอนที่|ตอน|บทที่|(?<![a-zA-Z])(?:ep\.?|episode|part|s\d+\s*e))\s*0*(\d{1,4})""", RegexOption.IGNORE_CASE)
+        .find(clean)
+    val num = match?.groupValues?.getOrNull(1)?.toIntOrNull()
+    return if (num != null && num >= 1) num else null
+  }
+
+  private data class ExtractedJsSource(
+    val label: String,
+    val track: AudioTrack,
+    val episodeLabel: String,
+    val url: String,
+    val directUrl: String?,
+  )
+
+  private data class RawJsCandidate(
+    val rawLabel: String,
+    val rawUrl: String,
+    val resolvedUrl: String,
+    val isDirect: Boolean,
+    val track: AudioTrack,
+    val parsedNum: Int?,
+    val isZero: Boolean,
+  )
+
+  private fun extractJsJsonEpisodeSources(
+    unescapedHtml: String,
+    cleanPageUrl: String,
+    defaultTrack: AudioTrack,
+  ): List<ExtractedJsSource> {
+    val candidates = mutableListOf<RawJsCandidate>()
+    // Match JSON objects like {"ep":"1","url":"https://..."} or {"title":"ตอนที่ 1","file":"https://..."}
+    val objRegex = Regex("""\{[^{}]{12,480}\}""")
+    val urlKeyRegex =
+      Regex(""""(?:url|embed|embed_url|src|file|link|iframe|stream|video|hls|m3u8)"\s*:\s*"((?:https?://|//|/)[^"\\]{6,})"""", RegexOption.IGNORE_CASE)
+    val labelKeyRegex =
+      Regex(""""(?:ep|episode|ep_name|name|title|label|num)"\s*:\s*(?:"([^"\\]{1,48})"|(\d{1,4}))""", RegexOption.IGNORE_CASE)
+
+    for (match in objRegex.findAll(unescapedHtml).take(250)) {
+      val chunk = match.value
+      if (!chunk.contains("http", ignoreCase = true) && !chunk.contains(".m3u8", ignoreCase = true)) continue
+      val urlMatch = urlKeyRegex.find(chunk) ?: continue
+      val labelMatch = labelKeyRegex.find(chunk) ?: continue
+      val rawUrl = urlMatch.groupValues[1].replace("&amp;", "&").trim()
+      val rawLabel = (labelMatch.groupValues[1].ifBlank { labelMatch.groupValues[2] }).trim()
+      val isZero = isZeroEpisodeLabel(rawLabel)
+      val detectedEp = detectEpisodeLabelFromText(rawLabel, rawUrl)
+      if (detectedEp == null && !isZero) continue
+      val resolved = SafeUrlValidator.resolveUrl(cleanPageUrl, rawUrl) ?: continue
+      if (!SafeUrlValidator.isSafeExternalUrl(resolved) || AdBlocker.isAdUrl(resolved)) continue
+      val isDirect = AdBlocker.isLikelyVideoStream(resolved)
+      candidates.add(
+        RawJsCandidate(
+          rawLabel = rawLabel,
+          rawUrl = rawUrl,
+          resolvedUrl = resolved,
+          isDirect = isDirect,
+          track = detectTrackWithFallback(chunk, defaultTrack),
+          parsedNum = detectedEp?.let { extractEpisodeNumber(it) },
+          isZero = isZero,
+        )
+      )
+    }
+
+    if (candidates.isEmpty()) return emptyList()
+
+    // Detect 0-based JSON episode arrays like {"ep": 0}, {"ep": 1}, {"ep": 2} and shift cleanly to EP 1, EP 2, EP 3
+    val hasZero = candidates.any { it.isZero }
+    val hasOne = candidates.any { it.parsedNum == 1 }
+    val allPureNumericOrZero = candidates.all { it.rawLabel.matches(Regex("""^\d{1,4}$""")) }
+    val shiftZeroBased = hasZero && hasOne && allPureNumericOrZero
+
+    return candidates.mapNotNull { c ->
+      val epLabel =
+        when {
+          shiftZeroBased && c.isZero -> "EP 1"
+          shiftZeroBased && c.parsedNum != null -> "EP ${c.parsedNum + 1}"
+          c.isZero -> ZERO_EPISODE_SENTINEL
+          else -> detectEpisodeLabelFromText(c.rawLabel, c.rawUrl)
+        } ?: return@mapNotNull null
+
+      ExtractedJsSource(
+        label = if (c.isDirect) "สตรีมตรง ($epLabel)" else epLabel,
+        track = c.track,
+        episodeLabel = epLabel,
+        url = c.resolvedUrl,
+        directUrl = if (c.isDirect) c.resolvedUrl else null,
+      )
+    }
+  }
+
+  /**
+   * Guarantees Episode 1 is always selectable when a series has episodes 2..N,
+   * never leaks "EP 0" to the UI, cleans duplicate generic "เต็มเรื่อง" entries
+   * once numbered episodes are found, and sorts episodes in natural ascending order.
+   */
+  private fun finalizeAndSortSeriesSources(
+    rawSources: List<VideoServerSource>,
+    cleanPageUrl: String,
+    currentPagePrimaryPlayUrl: String,
+    currentPageDirectUrl: String?,
+    defaultTrack: AudioTrack,
+    pageTitle: String,
+  ): List<VideoServerSource> {
+    if (rawSources.isEmpty()) return rawSources
+
+    val working = rawSources.toMutableList()
+
+    // Step 1: Eliminate any leftover "EP 0" / zero-indexed sentinel sources before Episode 1 checks.
+    val positiveNumbersGlobal = working.mapNotNull { extractEpisodeNumber(it.episodeLabel) }
+    val cleanPageUrlKey = cleanPageUrl.trimEnd('/').lowercase()
+    val ep1UrlKeys =
+      working
+        .filter { extractEpisodeNumber(it.episodeLabel) == 1 }
+        .map { it.embedOrPageUrl.trimEnd('/').lowercase() }
+        .toSet()
+
+    val normalizedZeroList = mutableListOf<VideoServerSource>()
+    val promotedZeroTracks = mutableSetOf<AudioTrack>()
+    for (src in working) {
+      if (!isZeroEpisodeLabel(src.episodeLabel)) {
+        normalizedZeroList.add(src)
+        continue
+      }
+      val trackHasPositive =
+        working.any { it.audioTrack == src.audioTrack && extractEpisodeNumber(it.episodeLabel) != null }
+      val trackHasEp1 =
+        working.any { it.audioTrack == src.audioTrack && extractEpisodeNumber(it.episodeLabel) == 1 }
+      val urlKey = src.embedOrPageUrl.trimEnd('/').lowercase()
+
+      when {
+        positiveNumbersGlobal.isEmpty() -> {
+          // Standalone movie that used episode=0 internally
+          normalizedZeroList.add(
+            src.copy(
+              episodeLabel = "เต็มเรื่อง",
+              label = if (isZeroEpisodeLabel(src.label)) "ตัวเล่นหลัก" else src.label,
+            )
+          )
+        }
+        (!trackHasEp1 && trackHasPositive && promotedZeroTracks.add(src.audioTrack)) -> {
+          // 0-indexed first episode of a series -> promote directly to EP 1!
+          normalizedZeroList.add(
+            src.copy(
+              episodeLabel = "EP 1",
+              label = "ตอนที่ 1 (ตัวเล่นหลัก)",
+            )
+          )
+        }
+        urlKey in ep1UrlKeys || urlKey == cleanPageUrlKey -> {
+          // Redundant duplicate of EP 1 / main page -> drop
+        }
+        else -> {
+          normalizedZeroList.add(
+            src.copy(
+              episodeLabel = "ตอนพิเศษ",
+              label = if (isZeroEpisodeLabel(src.label)) "ตอนพิเศษ" else src.label,
+            )
+          )
+        }
+      }
+    }
+
+    working.clear()
+    working.addAll(normalizedZeroList)
+
+    val numberedEpisodes = working.mapNotNull { src -> extractEpisodeNumber(src.episodeLabel)?.let { it to src } }
+    if (numberedEpisodes.isEmpty()) {
+      return working
+    }
+
+    // Step 2: Per-track Episode 1 guarantee — if any audio track has EP 2, 3, ... but is missing EP 1,
+    // promote that track's embedded player ("เต็มเรื่อง") or the current page's primary player to EP 1!
+    val tracksWithNumbers = numberedEpisodes.map { it.second.audioTrack }.distinct()
+    val pageEpFromUrl =
+      detectEpisodeLabelFromText("", cleanPageUrl)?.let { extractEpisodeNumber(it) }
+        ?: detectEpisodeLabelFromText(pageTitle, "")?.let { extractEpisodeNumber(it) }
+
+    for (track in tracksWithNumbers) {
+      val trackNumbered = working.mapNotNull { src ->
+        if (src.audioTrack == track) extractEpisodeNumber(src.episodeLabel)?.let { it to src } else null
+      }
+      if (trackNumbered.isEmpty()) continue
+      val hasEp1 = trackNumbered.any { it.first == 1 }
+      val minEpNum = trackNumbered.minOf { it.first }
+      if (!hasEp1 && minEpNum >= 2) {
+        val targetPromotedNum =
+          if (pageEpFromUrl != null && pageEpFromUrl >= 1 && trackNumbered.none { it.first == pageEpFromUrl }) {
+            pageEpFromUrl
+          } else {
+            1
+          }
+        val promotedLabel = "EP $targetPromotedNum"
+        val genericForTrack = working.firstOrNull { it.audioTrack == track && it.episodeLabel == "เต็มเรื่อง" }
+        val anyGeneric = genericForTrack ?: working.firstOrNull { it.episodeLabel == "เต็มเรื่อง" }
+        if (genericForTrack != null) {
+          val idx = working.indexOf(genericForTrack)
+          if (idx >= 0) {
+            working[idx] =
+              genericForTrack.copy(
+                episodeLabel = promotedLabel,
+                label = "ตอนที่ $targetPromotedNum (ตัวเล่นหลัก)",
+              )
+          }
+        } else {
+          val ep1Url = anyGeneric?.embedOrPageUrl ?: currentPagePrimaryPlayUrl.ifBlank { cleanPageUrl }
+          val ep1Direct = anyGeneric?.directStreamUrl ?: currentPageDirectUrl
+          working.add(
+            0,
+            VideoServerSource(
+              id = "promoted_ep_${track.name}_${targetPromotedNum}_${ep1Url.hashCode()}",
+              label = "ตอนที่ $targetPromotedNum (ตัวเล่นหลัก)",
+              audioTrack = track,
+              episodeLabel = promotedLabel,
+              embedOrPageUrl = ep1Url,
+              directStreamUrl = ep1Direct,
+              refererUrl = cleanPageUrl,
+            ),
+          )
+        }
+      }
+    }
+
+    // Step 3: Remove redundant generic "เต็มเรื่อง" entries that duplicate EP 1's URL or clutter a clean series episode list
+    val finalEp1Urls =
+      working
+        .filter { extractEpisodeNumber(it.episodeLabel) == 1 }
+        .map { it.embedOrPageUrl.trimEnd('/').lowercase() }
+        .toSet()
+
+    val cleaned =
+      if (working.any { extractEpisodeNumber(it.episodeLabel) != null }) {
+        working.filter { src ->
+          if (src.episodeLabel != "เต็มเรื่อง") {
+            true
+          } else {
+            val isDupOfEp1 = src.embedOrPageUrl.trimEnd('/').lowercase() in finalEp1Urls
+            !isDupOfEp1 && numberedEpisodes.size < 2
+          }
+        }
+      } else {
+        working
+      }
+
+    // Sort cleanly: numbered episodes ascending (EP 1, EP 2, ..., EP 10, EP 11...), non-numbered after
+    return cleaned.sortedWith(
+      compareBy<VideoServerSource>(
+        { extractEpisodeNumber(it.episodeLabel) == null },
+        { extractEpisodeNumber(it.episodeLabel) ?: Int.MAX_VALUE },
+      )
+    )
   }
 
   private fun isInsideExcludedSection(node: Element): Boolean {
@@ -2161,10 +2830,21 @@ class SiteScraperService(cacheDir: File? = null) {
       }
   }
 
-  private fun extractUrlFromOnclick(onclick: String): String? {
+  private fun extractUrlFromOnclick(onclick: String, baseUrl: String = ""): String? {
     if (onclick.isBlank()) return null
-    val match = Regex("""['"](https?://[^'"]+)['"]""").find(onclick)
-    return match?.groupValues?.getOrNull(1)
+    // 1. Absolute http(s) URL inside onclick
+    Regex("""['"](https?://[^'"]+)['"]""").find(onclick)?.groupValues?.getOrNull(1)?.let { return it }
+    // 2. Relative path URL inside onclick (e.g. changeEp('/series-ep-2/'))
+    if (baseUrl.isNotBlank()) {
+      Regex("""['"](/[A-Za-z0-9_./?=&%-]{2,})['"]""").find(onclick)?.groupValues?.getOrNull(1)?.let { rel ->
+        SafeUrlValidator.resolveUrl(baseUrl, rel)?.let { return it }
+      }
+    }
+    // 3. Base64-encoded URL inside onclick (e.g. openEp('aHR0cHM6Ly8...'))
+    Regex("""['"]([A-Za-z0-9+/=_-]{20,})['"]""").find(onclick)?.groupValues?.getOrNull(1)?.let { token ->
+      decodePossibleBase64Url(token)?.let { return it }
+    }
+    return null
   }
 
   private fun decodePossibleBase64Url(raw: String): String? {
@@ -2362,7 +3042,7 @@ class SiteScraperService(cacheDir: File? = null) {
   }
 
   private fun extractEpisodeBadge(text: String): String {
-    val epRegex = Regex("""(EP\.?\s*\d+(?:\s*-\s*\d+)?|ตอนที่\s*\d+|จบแล้ว)""", RegexOption.IGNORE_CASE)
+    val epRegex = Regex("""((?<![a-zA-Z])EP\.?\s*0*[1-9]\d*(?:\s*-\s*0*[1-9]\d*)?|ตอนที่\s*0*[1-9]\d*|จบแล้ว)""", RegexOption.IGNORE_CASE)
     return epRegex.find(text)?.value?.trim().orEmpty()
   }
 

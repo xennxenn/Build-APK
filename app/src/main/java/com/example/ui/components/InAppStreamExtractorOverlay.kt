@@ -586,12 +586,13 @@ private const val STREAM_CAPTURE_HOOK_JS = """
 (function() {
   if (window.__dootvHooked) return;
   window.__dootvHooked = true;
+  try { window.open = function() { return null; }; } catch (e) {}
   function report(u) {
     try {
       if (!u || typeof u !== 'string') return;
       if (u.indexOf('blob:') === 0 || u.indexOf('data:') === 0) return;
       var low = u.toLowerCase();
-      if (low.indexOf('.m3u8') !== -1 || low.indexOf('/hls/') !== -1 || low.indexOf('/manifest') !== -1 || low.indexOf('.mp4') !== -1 || low.indexOf('videoplayback') !== -1) {
+      if (low.indexOf('.m3u8') !== -1 || low.indexOf('/hls/') !== -1 || low.indexOf('/manifest') !== -1 || low.indexOf('.mp4') !== -1 || low.indexOf('videoplayback') !== -1 || low.indexOf('.mpd') !== -1) {
         if (window.DooTVStreamBridge && window.DooTVStreamBridge.onMediaUrlFound) {
           window.DooTVStreamBridge.onMediaUrlFound(u, window.location.href || '');
         }
@@ -616,13 +617,54 @@ private const val STREAM_CAPTURE_HOOK_JS = """
     }
   } catch (e) {}
   try {
+    var srcDesc = Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype, 'src');
+    if (srcDesc && srcDesc.set) {
+      Object.defineProperty(HTMLMediaElement.prototype, 'src', {
+        set: function(v) { report(v); return srcDesc.set.call(this, v); },
+        get: srcDesc.get
+      });
+    }
+  } catch (e) {}
+  function unlockDomAndOverlays() {
+    try {
+      // Enable locked/disabled episode links & buttons
+      document.querySelectorAll('[disabled], .locked, .ep-lock, .episode-lock, .disabled').forEach(function(el) {
+        el.removeAttribute('disabled');
+        el.classList.remove('locked', 'disabled', 'ep-lock', 'episode-lock');
+        el.style.pointerEvents = 'auto';
+        el.style.opacity = '1';
+      });
+      // Unhide hidden episode lists / tabs
+      document.querySelectorAll('.episode-list, .episodes-list, .list-episode, .list-ep, .ep-list, .halim-list-eps, .episodios').forEach(function(el) {
+        if (window.getComputedStyle(el).display === 'none') {
+          el.style.display = 'block';
+        }
+      });
+      // Dismiss common ad-gate / countdown overlays blocking the player without touching Cloudflare Turnstile
+      document.querySelectorAll('div, section, aside').forEach(function(el) {
+        var cls = ((el.className || '') + ' ' + (el.id || '')).toLowerCase();
+        if (cls.indexOf('cf-') !== -1 || cls.indexOf('turnstile') !== -1 || cls.indexOf('challenge') !== -1) return;
+        if (cls.indexOf('ad-overlay') !== -1 || cls.indexOf('adgate') !== -1 || cls.indexOf('popup-ad') !== -1 || cls.indexOf('lock-overlay') !== -1 || cls.indexOf('countdown-overlay') !== -1 || cls.indexOf('vip-lock') !== -1) {
+          el.style.display = 'none';
+          el.style.pointerEvents = 'none';
+        }
+      });
+    } catch (e) {}
+  }
+  try {
     var scanDom = function() {
+      unlockDomAndOverlays();
       document.querySelectorAll('video, source').forEach(function(el) {
         report(el.currentSrc || el.src || el.getAttribute('src'));
       });
+      if (window.performance && window.performance.getEntriesByType) {
+        window.performance.getEntriesByType('resource').forEach(function(entry) {
+          if (entry && entry.name) report(entry.name);
+        });
+      }
     };
     scanDom();
-    setInterval(scanDom, 1000);
+    setInterval(scanDom, 900);
   } catch (e) {}
 })();
 """

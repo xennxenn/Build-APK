@@ -23,11 +23,16 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.LiveTv
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -55,6 +60,7 @@ import com.example.ui.theme.CinemaCrimson
 import com.example.ui.theme.EmeraldLive
 import com.example.ui.theme.FocusRingWhite
 import com.example.ui.theme.ObsidianCard
+import com.example.ui.theme.ObsidianOutline
 import com.example.ui.theme.ObsidianVoid
 import com.example.ui.theme.ProjectorGold
 import com.example.ui.theme.TheaterSilver
@@ -71,11 +77,20 @@ fun LiveTvScreen(
 ) {
   val horizontalPad = if (isWideLayout) 28.dp else 16.dp
   var selectedGroup by remember { mutableStateOf(TvChannelGroup.ALL) }
+  var searchQuery by remember { mutableStateOf("") }
 
   val filteredChannels =
-    remember(channels, selectedGroup) {
-      if (selectedGroup == TvChannelGroup.ALL) channels
-      else channels.filter { it.group == selectedGroup }
+    remember(channels, selectedGroup, searchQuery) {
+      val byGroup =
+        if (selectedGroup == TvChannelGroup.ALL) channels
+        else channels.filter { it.group == selectedGroup }
+      val q = searchQuery.trim()
+      if (q.isEmpty()) byGroup
+      else byGroup.filter {
+        it.name.contains(q, ignoreCase = true) ||
+          it.shortName.contains(q, ignoreCase = true) ||
+          it.number.toString().contains(q)
+      }
     }
 
   Column(
@@ -117,7 +132,7 @@ fun LiveTvScreen(
             )
           }
           Text(
-            text = "รับชมทีวีสดครบทุกช่องของไทย (${channels.size} ช่อง) เลือกความคมชัดและอัตราส่วนจอได้ในตัวเล่น",
+            text = "รับชมทีวีดิจิตอลไทยและทีวีออนไลน์สดฟรี (${channels.size} ช่อง) ไม่บันทึกลงประวัติการรับชม",
             style = MaterialTheme.typography.bodySmall,
             color = TheaterSilver,
             maxLines = 2,
@@ -134,6 +149,42 @@ fun LiveTvScreen(
         modifier = Modifier.testTag("live_tv_refresh_button"),
       )
     }
+
+    // Channel Search Field
+    OutlinedTextField(
+      value = searchQuery,
+      onValueChange = { searchQuery = it },
+      placeholder = { Text("ค้นหาช่องทีวี เช่น 3HD, MONO29, NHK, Red Bull, DLTV…", color = TheaterSilver) },
+      leadingIcon = {
+        Icon(imageVector = Icons.Rounded.Search, contentDescription = null, tint = TheaterSilver)
+      },
+      trailingIcon = {
+        if (searchQuery.isNotEmpty()) {
+          IconButton(
+            onClick = { searchQuery = "" },
+            modifier = Modifier.testTag("live_tv_search_clear"),
+          ) {
+            Icon(imageVector = Icons.Rounded.Close, contentDescription = "ล้างคำค้นหา", tint = TheaterSilver)
+          }
+        }
+      },
+      singleLine = true,
+      shape = RoundedCornerShape(14.dp),
+      colors =
+        OutlinedTextFieldDefaults.colors(
+          focusedBorderColor = FocusRingWhite,
+          unfocusedBorderColor = ObsidianOutline,
+          focusedContainerColor = ObsidianCard,
+          unfocusedContainerColor = ObsidianCard.copy(alpha = 0.72f),
+          focusedTextColor = TheaterSnow,
+          unfocusedTextColor = TheaterSnow,
+          cursorColor = EmeraldLive,
+        ),
+      modifier =
+        Modifier.fillMaxWidth()
+          .padding(horizontal = horizontalPad)
+          .testTag("live_tv_search_input"),
+    )
 
     // Channel Group Filter Chips
     LazyRow(

@@ -416,6 +416,9 @@ fun DooTVApp(
           onPlaySource = { detail, source, resumeMs ->
             viewModel.startPlayback(detail, source, resumeMs)
           },
+          onOpenWebUnlock = { detail, track ->
+            viewModel.openWebUnlockForDetail(detail, track)
+          },
           onToggleFavorite = { detail -> viewModel.toggleFavorite(detail) },
           onRelatedMovieClick = { related -> viewModel.openMovieDetail(related) },
           onRetry = {

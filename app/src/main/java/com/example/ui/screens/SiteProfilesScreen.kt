@@ -208,9 +208,9 @@ fun SiteProfilesScreen(
             color = TheaterSnow,
           )
           Text(
-            text = "รองรับเฉพาะเว็บไซต์ HTTPS ที่ปลอดภัย สามารถเพิ่มเว็บดูหนังหรือซีรีส์ที่ต้องการได้ไม่จำกัด",
+            text = "รองรับเว็บไซต์ HTTPS ที่ปลอดภัย • โปรไฟล์เว็บที่คุณเพิ่มเองจะบันทึกไว้เฉพาะในเครื่องนี้เท่านั้น ไม่ซิงค์หรือแชร์ไปแสดงกับผู้อื่นหรือเครื่องอื่น",
             style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            color = EmeraldLive,
           )
 
           OutlinedTextField(
@@ -402,12 +402,24 @@ private fun SiteProfileCard(
             overflow = TextOverflow.Ellipsis,
           )
 
-          if (profile.badgeLabel.isNotBlank()) {
-            CinemaBadge(
-              text = profile.badgeLabel,
-              containerColor = ProjectorGold.copy(alpha = 0.18f),
-              contentColor = ProjectorGold,
-            )
+          Row(
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+          ) {
+            if (profile.badgeLabel.isNotBlank()) {
+              CinemaBadge(
+                text = profile.badgeLabel,
+                containerColor = ProjectorGold.copy(alpha = 0.18f),
+                contentColor = ProjectorGold,
+              )
+            }
+            if (!profile.isBuiltIn) {
+              CinemaBadge(
+                text = "เฉพาะเครื่องนี้",
+                containerColor = EmeraldLive.copy(alpha = 0.18f),
+                contentColor = EmeraldLive,
+              )
+            }
           }
         }
       }

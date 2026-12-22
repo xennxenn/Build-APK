@@ -8,10 +8,14 @@ import kotlinx.coroutines.flow.Flow
 
 @Dao
 interface WatchHistoryDao {
-  @Query("SELECT * FROM watch_history WHERE lastWatchedAt > 0 ORDER BY lastWatchedAt DESC LIMIT 50")
+  @Query(
+    "SELECT * FROM watch_history WHERE lastWatchedAt > 0 AND movieUrl NOT LIKE 'livetv://%' ORDER BY lastWatchedAt DESC LIMIT 50"
+  )
   fun observeWatchHistory(): Flow<List<WatchHistoryEntity>>
 
-  @Query("SELECT * FROM watch_history WHERE lastWatchedAt > 0 AND positionMs > 3000 ORDER BY lastWatchedAt DESC LIMIT 15")
+  @Query(
+    "SELECT * FROM watch_history WHERE lastWatchedAt > 0 AND positionMs > 3000 AND movieUrl NOT LIKE 'livetv://%' ORDER BY lastWatchedAt DESC LIMIT 15"
+  )
   fun observeContinueWatching(): Flow<List<WatchHistoryEntity>>
 
   @Query("SELECT * FROM watch_history WHERE isFavorite = 1 ORDER BY lastWatchedAt DESC")
@@ -31,6 +35,9 @@ interface WatchHistoryDao {
 
   @Query("DELETE FROM watch_history WHERE movieUrl = :movieUrl")
   suspend fun deleteByUrl(movieUrl: String)
+
+  @Query("DELETE FROM watch_history WHERE movieUrl LIKE 'livetv://%'")
+  suspend fun deleteLiveTvHistory()
 
   @Query("DELETE FROM watch_history")
   suspend fun deleteAll()
