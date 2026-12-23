@@ -16,6 +16,9 @@ import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import com.example.MainActivity
 import com.example.R
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 
 /**
  * Policy-compliant mediaPlayback foreground service that keeps the Cast LAN stream relay,
@@ -31,6 +34,7 @@ class CastRelayForegroundService : Service() {
 
   override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
     if (intent?.action == ACTION_STOP) {
+      _isIpadRelayActive.value = false
       ChromecastManager.disconnectFromNotification(applicationContext)
       stopSelf()
       return START_NOT_STICKY
@@ -39,6 +43,10 @@ class CastRelayForegroundService : Service() {
     val deviceName = intent?.getStringExtra(EXTRA_DEVICE_NAME).orEmpty().ifBlank { "Chromecast TV" }
     val mediaTitle = intent?.getStringExtra(EXTRA_MEDIA_TITLE).orEmpty().ifBlank { "DooTV" }
     val usingRelay = intent?.getBooleanExtra(EXTRA_USING_RELAY, true) ?: true
+    val isIpadMode = intent?.getBooleanExtra(EXTRA_IPAD_MODE, false) ?: false
+    if (isIpadMode) {
+      _isIpadRelayActive.value = true
+    }
 
     ensureNotificationChannel()
     val notification = buildNotification(deviceName, mediaTitle, usingRelay)
@@ -156,6 +164,7 @@ class CastRelayForegroundService : Service() {
   }
 
   override fun onDestroy() {
+    _isIpadRelayActive.value = false
     releaseLocks()
     CastStreamRelayServer.stop()
     super.onDestroy()
@@ -168,18 +177,27 @@ class CastRelayForegroundService : Service() {
     private const val EXTRA_DEVICE_NAME = "extra_device_name"
     private const val EXTRA_MEDIA_TITLE = "extra_media_title"
     private const val EXTRA_USING_RELAY = "extra_using_relay"
+    private const val EXTRA_IPAD_MODE = "extra_ipad_mode"
+
+    private val _isIpadRelayActive = MutableStateFlow(false)
+    val isIpadRelayActive: StateFlow<Boolean> = _isIpadRelayActive.asStateFlow()
 
     fun start(
       context: Context,
       deviceName: String,
       mediaTitle: String,
       usingRelay: Boolean,
+      isIpadMode: Boolean = false,
     ) {
+      if (isIpadMode) {
+        _isIpadRelayActive.value = true
+      }
       val intent =
         Intent(context.applicationContext, CastRelayForegroundService::class.java).apply {
           putExtra(EXTRA_DEVICE_NAME, deviceName)
           putExtra(EXTRA_MEDIA_TITLE, mediaTitle)
           putExtra(EXTRA_USING_RELAY, usingRelay)
+          putExtra(EXTRA_IPAD_MODE, isIpadMode)
         }
       runCatching {
         ContextCompat.startForegroundService(context.applicationContext, intent)
@@ -187,6 +205,7 @@ class CastRelayForegroundService : Service() {
     }
 
     fun stop(context: Context) {
+      _isIpadRelayActive.value = false
       runCatching {
         context.applicationContext.stopService(
           Intent(context.applicationContext, CastRelayForegroundService::class.java)

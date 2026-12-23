@@ -56,6 +56,7 @@ import androidx.compose.material.icons.rounded.ScreenRotation
 import androidx.compose.material.icons.rounded.Security
 import androidx.compose.material.icons.rounded.SkipNext
 import androidx.compose.material.icons.rounded.SkipPrevious
+import androidx.compose.material.icons.rounded.TabletMac
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Slider
@@ -107,7 +108,9 @@ import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.exoplayer.upstream.DefaultLoadErrorHandlingPolicy
 import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.R
+import com.example.data.cast.CastRelayForegroundService
 import com.example.data.cast.CastTransportMode
 import com.example.data.cast.CastUiState
 import com.example.data.cast.ChromecastManager
@@ -123,6 +126,7 @@ import com.example.ui.components.CinemaBadge
 import com.example.ui.components.CinemaFilterChip
 import com.example.ui.components.InAppExtractorMode
 import com.example.ui.components.InAppStreamExtractorOverlay
+import com.example.ui.components.IpadVlcCastOverlay
 import com.example.ui.theme.CinemaCrimson
 import com.example.ui.theme.EmeraldLive
 import com.example.ui.theme.FocusRingWhite
@@ -280,16 +284,20 @@ fun CinemaPlayerScreen(
   var showControls by remember { mutableStateOf(true) }
   var showAspectPicker by remember { mutableStateOf(false) }
   var showQualityPicker by remember { mutableStateOf(false) }
+  var showIpadVlcCast by remember { mutableStateOf(false) }
+  val isIpadRelayActive by CastRelayForegroundService.isIpadRelayActive.collectAsStateWithLifecycle()
   var lastInteractionToken by remember { mutableIntStateOf(0) }
 
   // Re-assert immersive fullscreen for local viewing, OR release screen wake-lock when casting
-  // so the user can turn off their phone screen while the TV keeps playing smoothly!
-  LaunchedEffect(activity, showControls, forceLandscapeInPlayer, isCasting) {
+  // to Chromecast / iPad VLC so the user can turn off their phone screen while streaming continues!
+  LaunchedEffect(activity, showControls, forceLandscapeInPlayer, isCasting, showIpadVlcCast, isIpadRelayActive) {
     val w = activity?.window ?: return@LaunchedEffect
     val controller = WindowCompat.getInsetsController(w, w.decorView)
-    if (isCasting) {
+    if (isCasting || showIpadVlcCast || isIpadRelayActive) {
       w.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-      controller.show(WindowInsetsCompat.Type.systemBars())
+      if (isCasting || showIpadVlcCast) {
+        controller.show(WindowInsetsCompat.Type.systemBars())
+      }
     } else {
       w.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
       controller.systemBarsBehavior =
@@ -395,9 +403,9 @@ fun CinemaPlayerScreen(
     }
   }
 
-  // Auto-hide Cinema HUD after 5 seconds of inactivity during native playback (unless actively scrubbing)
-  LaunchedEffect(showControls, lastInteractionToken, isPlaying, useNativeExoPlayer, dpadHoldDirection) {
-    if (showControls && isPlaying && useNativeExoPlayer && dpadHoldDirection == 0) {
+  // Auto-hide Cinema HUD after 5 seconds of inactivity during native playback (unless actively scrubbing or iPad Cast open)
+  LaunchedEffect(showControls, lastInteractionToken, isPlaying, useNativeExoPlayer, dpadHoldDirection, showIpadVlcCast) {
+    if (showControls && isPlaying && useNativeExoPlayer && dpadHoldDirection == 0 && !showIpadVlcCast) {
       delay(5_000L)
       showControls = false
       showAspectPicker = false
@@ -737,7 +745,9 @@ fun CinemaPlayerScreen(
     }
 
   BackHandler {
-    if (showInAppExtractor) {
+    if (showIpadVlcCast) {
+      showIpadVlcCast = false
+    } else if (showInAppExtractor) {
       showInAppExtractor = false
     } else if (showControls && useNativeExoPlayer) {
       showControls = false
@@ -1091,6 +1101,13 @@ fun CinemaPlayerScreen(
                   )
                 },
                 modifier = Modifier.testTag("player_handoff_chooser"),
+              )
+              CinemaActionButton(
+                text = "ส่งไป iPad / VLC",
+                icon = Icons.Rounded.TabletMac,
+                primary = false,
+                onClick = { showIpadVlcCast = true },
+                modifier = Modifier.testTag("player_handoff_ipad_vlc"),
               )
               CinemaActionButton(
                 text = "เล่นในแอป (ExoPlayer)",
@@ -1501,6 +1518,22 @@ fun CinemaPlayerScreen(
             }
             if (resolved != null && resolved.isDirectMedia) {
               CinemaActionButton(
+                text = if (isIpadRelayActive) "กำลังส่ง iPad" else "iPad / VLC",
+                icon = Icons.Rounded.TabletMac,
+                primary = false,
+                selected = isIpadRelayActive,
+                onClick = {
+                  lastInteractionToken++
+                  exoPlayer?.pause()
+                  val (pos, dur) = currentPosAndDur()
+                  if (pos > 0L) {
+                    onSaveProgress(pos, dur)
+                  }
+                  showIpadVlcCast = true
+                },
+                modifier = Modifier.testTag("player_hud_ipad_vlc_button"),
+              )
+              CinemaActionButton(
                 text = "VLC / MX",
                 icon = Icons.Rounded.OpenInNew,
                 primary = false,
@@ -1789,6 +1822,26 @@ fun CinemaPlayerScreen(
           onClose = { showInAppExtractor = false },
         )
       }
+    }
+
+    // 8. Android -> iPad / VLC Smart Cast Overlay (4G/5G Direct + Wi-Fi/Hotspot/Tailscale Relay with QR Code)
+    if (showIpadVlcCast && resolved != null && resolved.isDirectMedia) {
+      IpadVlcCastOverlay(
+        title = session.detail.title,
+        episodeLabel = session.currentSource.episodeLabel,
+        streamUrl = resolved.streamUrl,
+        headers = resolved.headers,
+        isHls = resolved.isHls,
+        okHttpClient = okHttpClient,
+        onStopRelayAndClose = {
+          CastRelayForegroundService.stop(context)
+          showIpadVlcCast = false
+          osdFeedbackText = "หยุดส่งสตรีมไป iPad แล้ว"
+        },
+        onClose = {
+          showIpadVlcCast = false
+        },
+      )
     }
   }
 }
