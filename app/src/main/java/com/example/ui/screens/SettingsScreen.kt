@@ -66,10 +66,13 @@ import com.example.ui.components.CinemaFilterChip
 import com.example.ui.theme.CinemaCrimson
 import com.example.ui.theme.EmeraldLive
 import com.example.ui.theme.FocusRingWhite
-import com.example.ui.theme.ObsidianCard
+import com.example.ui.theme.GlassBorder
+import com.example.ui.theme.GlassSurface
+import com.example.ui.theme.GlassSurfaceElevated
 import com.example.ui.theme.ProjectorGold
 import com.example.ui.theme.SapphireAccent
 import com.example.ui.theme.TheaterSnow
+import com.example.ui.util.ExternalPlayerLauncher
 
 import androidx.compose.material.icons.rounded.PhoneAndroid
 
@@ -91,6 +94,7 @@ fun SettingsScreen(
   var adBlockEnabled by remember(settings.adBlockEnabled) { mutableStateOf(settings.adBlockEnabled) }
   var selectedPlayer by remember(settings.preferredPlayer) { mutableStateOf(settings.preferredPlayer) }
   var savedMessage by remember { mutableStateOf(false) }
+  val installedExternalPlayers = remember(context) { ExternalPlayerLauncher.queryInstalledVideoPlayers(context) }
 
   LazyColumn(
     modifier = modifier.fillMaxSize().testTag("settings_scroll"),
@@ -353,12 +357,24 @@ fun SettingsScreen(
               accentColor = CinemaCrimson,
               onClick = {
                 selectedPlayer = pref
-                savedMessage = false
+                onSaveSettings(selectedAudio, adBlockEnabled, pref)
+                savedMessage = true
               },
               modifier = Modifier.testTag("settings_player_${pref.name}"),
             )
           }
         }
+        val detectedSummary =
+          if (installedExternalPlayers.isNotEmpty()) {
+            "ตรวจพบแอปเล่นวิดีโอภายนอกในเครื่อง: ${installedExternalPlayers.joinToString(", ") { it.label }}"
+          } else {
+            "ยังตรวจไม่พบ VLC หรือ MX Player ในเครื่อง — สามารถเลือก 'เลือกแอปภายนอกทุกครั้ง' เพื่อใช้ตัวเลือกของระบบ Android ได้"
+          }
+        Text(
+          text = detectedSummary,
+          style = MaterialTheme.typography.bodySmall,
+          color = if (installedExternalPlayers.isNotEmpty()) EmeraldLive else MaterialTheme.colorScheme.onSurfaceVariant,
+        )
       }
     }
 
@@ -378,7 +394,8 @@ fun SettingsScreen(
             selected = selectedAudio == AudioTrack.THAI_DUB,
             onClick = {
               selectedAudio = AudioTrack.THAI_DUB
-              savedMessage = false
+              onSaveSettings(AudioTrack.THAI_DUB, adBlockEnabled, selectedPlayer)
+              savedMessage = true
             },
             modifier = Modifier.testTag("settings_audio_dub"),
           )
@@ -389,7 +406,8 @@ fun SettingsScreen(
             selected = selectedAudio == AudioTrack.THAI_SUB,
             onClick = {
               selectedAudio = AudioTrack.THAI_SUB
-              savedMessage = false
+              onSaveSettings(AudioTrack.THAI_SUB, adBlockEnabled, selectedPlayer)
+              savedMessage = true
             },
             modifier = Modifier.testTag("settings_audio_sub"),
           )
@@ -403,16 +421,18 @@ fun SettingsScreen(
       val isAdRowFocused by adRowInteraction.collectIsFocusedAsState()
       Surface(
         onClick = {
-          adBlockEnabled = !adBlockEnabled
-          savedMessage = false
+          val nextAdBlock = !adBlockEnabled
+          adBlockEnabled = nextAdBlock
+          onSaveSettings(selectedAudio, nextAdBlock, selectedPlayer)
+          savedMessage = true
         },
         interactionSource = adRowInteraction,
-        shape = RoundedCornerShape(18.dp),
-        color = if (isAdRowFocused) ObsidianCard.copy(alpha = 0.95f) else ObsidianCard,
+        shape = RoundedCornerShape(12.dp),
+        color = if (isAdRowFocused) GlassSurfaceElevated else GlassSurface,
         border =
           BorderStroke(
-            width = if (isAdRowFocused) 2.5.dp else 1.dp,
-            color = if (isAdRowFocused) FocusRingWhite else Color.White.copy(alpha = 0.08f),
+            width = if (isAdRowFocused) 2.dp else 1.dp,
+            color = if (isAdRowFocused) FocusRingWhite else GlassBorder,
           ),
         modifier = Modifier.fillMaxWidth().widthIn(max = 780.dp).testTag("settings_adblock_switch"),
       ) {
@@ -517,13 +537,13 @@ private fun SettingsCard(
   content: @Composable () -> Unit,
 ) {
   Surface(
-    shape = RoundedCornerShape(18.dp),
-    color = ObsidianCard,
-    border = BorderStroke(1.dp, Color.White.copy(alpha = 0.08f)),
+    shape = RoundedCornerShape(12.dp),
+    color = GlassSurface,
+    border = BorderStroke(1.dp, GlassBorder),
     modifier = modifier.fillMaxWidth(),
   ) {
     Column(
-      modifier = Modifier.padding(20.dp),
+      modifier = Modifier.padding(18.dp),
       verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
       content()

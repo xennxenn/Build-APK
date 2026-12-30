@@ -59,8 +59,9 @@ import com.example.ui.components.CinemaFilterChip
 import com.example.ui.theme.CinemaCrimson
 import com.example.ui.theme.EmeraldLive
 import com.example.ui.theme.FocusRingWhite
-import com.example.ui.theme.ObsidianCard
-import com.example.ui.theme.ObsidianOutline
+import com.example.ui.theme.GlassBorder
+import com.example.ui.theme.GlassSurface
+import com.example.ui.theme.GlassSurfaceElevated
 import com.example.ui.theme.ObsidianVoid
 import com.example.ui.theme.ProjectorGold
 import com.example.ui.theme.TheaterSilver
@@ -169,16 +170,16 @@ fun LiveTvScreen(
         }
       },
       singleLine = true,
-      shape = RoundedCornerShape(14.dp),
+      shape = RoundedCornerShape(10.dp),
       colors =
         OutlinedTextFieldDefaults.colors(
           focusedBorderColor = FocusRingWhite,
-          unfocusedBorderColor = ObsidianOutline,
-          focusedContainerColor = ObsidianCard,
-          unfocusedContainerColor = ObsidianCard.copy(alpha = 0.72f),
+          unfocusedBorderColor = GlassBorder,
+          focusedContainerColor = GlassSurfaceElevated,
+          unfocusedContainerColor = GlassSurface,
           focusedTextColor = TheaterSnow,
           unfocusedTextColor = TheaterSnow,
-          cursorColor = EmeraldLive,
+          cursorColor = CinemaCrimson,
         ),
       modifier =
         Modifier.fillMaxWidth()
@@ -232,17 +233,17 @@ private fun LiveTvChannelCard(
   Surface(
     onClick = onClick,
     interactionSource = interactionSource,
-    shape = RoundedCornerShape(18.dp),
-    color = if (isFocused) ObsidianCard else ObsidianCard.copy(alpha = 0.84f),
+    shape = RoundedCornerShape(10.dp),
+    color = if (isFocused) GlassSurfaceElevated else GlassSurface,
     border =
       BorderStroke(
-        width = if (isFocused) 2.5.dp else 1.dp,
-        color = if (isFocused) FocusRingWhite else Color.White.copy(alpha = 0.1f),
+        width = if (isFocused) 2.dp else 1.dp,
+        color = if (isFocused) FocusRingWhite else GlassBorder,
       ),
     modifier = Modifier.fillMaxWidth().testTag("live_tv_card_${channel.id}"),
   ) {
     Column(
-      modifier = Modifier.fillMaxWidth().padding(14.dp),
+      modifier = Modifier.fillMaxWidth().padding(12.dp),
       verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
       Row(
@@ -251,7 +252,7 @@ private fun LiveTvChannelCard(
         verticalAlignment = Alignment.CenterVertically,
       ) {
         Surface(
-          shape = RoundedCornerShape(10.dp),
+          shape = RoundedCornerShape(6.dp),
           color = accentColor,
         ) {
           Text(
@@ -259,18 +260,19 @@ private fun LiveTvChannelCard(
             style = MaterialTheme.typography.labelMedium,
             color = TheaterSnow,
             fontWeight = FontWeight.Bold,
-            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
           )
         }
         Row(
           verticalAlignment = Alignment.CenterVertically,
           horizontalArrangement = Arrangement.spacedBy(4.dp),
         ) {
-          Box(modifier = Modifier.size(7.dp).clip(CircleShape).background(EmeraldLive))
+          val liveColor = if (channel.isVerifiedLive) EmeraldLive else ProjectorGold
+          Box(modifier = Modifier.size(7.dp).clip(CircleShape).background(liveColor))
           Text(
-            text = "สด",
+            text = if (channel.isVerifiedLive) "LIVE พร้อมดู" else "สด",
             style = MaterialTheme.typography.labelSmall,
-            color = EmeraldLive,
+            color = liveColor,
             fontWeight = FontWeight.Bold,
           )
         }
@@ -280,9 +282,9 @@ private fun LiveTvChannelCard(
       Box(
         modifier =
           Modifier.fillMaxWidth()
-            .height(68.dp)
-            .clip(RoundedCornerShape(12.dp))
-            .background(ObsidianVoid.copy(alpha = 0.72f)),
+            .height(66.dp)
+            .clip(RoundedCornerShape(8.dp))
+            .background(ObsidianVoid.copy(alpha = 0.65f)),
         contentAlignment = Alignment.Center,
       ) {
         if (channel.logoUrl.startsWith("http", ignoreCase = true)) {

@@ -440,7 +440,53 @@ class SiteScraperService(cacheDir: File? = null) {
           .distinct()
           .take(6)
 
-      val sources = extractVideoSources(doc, safeUrl, rawTitle)
+      var sources = extractVideoSources(doc, safeUrl, rawTitle)
+
+      // Auto-harvest episodes from embedded player iframes or watch sub-pages when the outer detail page
+      // only embeds a player shell (common on 123-hdr.com, 123-hd, 24-hd, and Thai series themes).
+      if (sources.none { extractEpisodeNumber(it.episodeLabel) != null }) {
+        val nestedTargets =
+          buildList {
+            // 1. Primary video player iframes on the page
+            extractRankedVideoIframes(doc, safeUrl).take(2).forEach { add(it.second) }
+            // 2. Explicit "ดูเลย / Watch / Play / เลือกตอน" sub-page links on the same site
+            val pageHost = SafeUrlValidator.extractHost(safeUrl)
+            doc.select("a[href]").forEach { a ->
+              val txt = a.text().trim()
+              val href = SafeUrlValidator.resolveUrl(safeUrl, a.attr("href")) ?: return@forEach
+              if (href.trimEnd('/').equals(safeUrl.trimEnd('/'), ignoreCase = true)) return@forEach
+              if (SafeUrlValidator.extractHost(href).equals(pageHost, ignoreCase = true)) {
+                val lowerHref = href.lowercase()
+                val looksLikeWatchLink =
+                  lowerHref.contains("/watch/") ||
+                    lowerHref.contains("/play/") ||
+                    lowerHref.contains("/player/") ||
+                    txt.contains("ดูตอนที่", ignoreCase = true) ||
+                    txt.contains("ดูซีรีส์", ignoreCase = true) ||
+                    txt.equals("ดูหนังออนไลน์", ignoreCase = true) ||
+                    txt.equals("ดูเลย", ignoreCase = true)
+                if (looksLikeWatchLink && !AdBlocker.isAdUrl(href)) {
+                  add(href)
+                }
+              }
+            }
+          }.distinct().take(2)
+
+        for (nestedUrl in nestedTargets) {
+          if (AdBlocker.isLikelyVideoStream(nestedUrl)) continue
+          val nestedSources =
+            runCatching {
+              val nestedHtml = fetchHtml(nestedUrl, referer = safeUrl)
+              val nestedDoc = Jsoup.parse(nestedHtml, nestedUrl)
+              extractVideoSources(nestedDoc, nestedUrl, rawTitle)
+            }.getOrNull().orEmpty()
+          if (nestedSources.any { extractEpisodeNumber(it.episodeLabel) != null }) {
+            sources = nestedSources
+            break
+          }
+        }
+      }
+
       val availableTracks =
         sources.map { it.audioTrack }.distinct().ifEmpty {
           val detected = AudioTrack.detectFromText("$rawTitle $pageMetaText")
@@ -2220,27 +2266,40 @@ class SiteScraperService(cacheDir: File? = null) {
       )
     }
 
-    // 4. Comprehensive Episode / Season / Audio Tabs / Locked-Episode & Server Scanner
+    // 4. Comprehensive Episode / Season / Audio Tabs & Server Scanner (supports 123-hdr.com, HaLim, DooPlay, Thai WP themes)
     val tabAndEpSelectors =
       listOf(
-        ".halim-list-eps a, .halim-list-eps span, .halim-list-eps li",
+        ".halim-list-eps a, .halim-list-eps span, .halim-list-eps li, .halim-episode a, .halim-episode button",
         "#halim-list-server a, #halim-list-server li",
         "a[href*='-ep-'], a[href*='/ep-'], a[href*='/ep/'], a[href*='/episode'], a[href*='?ep='], a[href*='&ep='], a[href*='episode='], a[href*='ตอนที่'], a[href*='%E0%B8%95%E0%B8%AD%E0%B8%99']",
-        ".episodios a, .episodios li a, .se-c a, .seasons a, .season-list a",
+        ".episodios a, .episodios li a, .se-c a, .seasons a, .season-list a, .season-episodes a",
         ".episode-list a, .episode-list button, .episode-list li, .episode-list span",
-        ".episodes-list a, .episodes-list button, .episodes-list li",
-        ".list-episode a, .list-episode button, .list-episode li, .list-episodes a",
-        ".list-ep a, .list-ep button, .list-ep li, .ep-list a, .ep-list button, .ep-list li",
-        ".movie-eps a, .series-eps a, .ep-item a, .episode-item a, .episode a, .btn-ep",
+        ".episodes-list a, .episodes-list button, .episodes-list li, ul.episodes a, ul.episodes li",
+        ".list-episode a, .list-episode button, .list-episode li, .list-episodes a, .list-eps a, .eps-list a",
+        ".list-ep a, .list-ep button, .list-ep li, .ep-list a, .ep-list button, .ep-list li, .ep-box a, .ep-box button",
+        ".movie-eps a, .movie-episodes a, .series-eps a, .watch-list a, .ep-item a, .episode-item a, .episode a, .btn-ep, .btn-episode",
         ".player-tabs a, .player-tabs button, .player-tabs li",
         ".server-list a, .server-list button, .servers a, .servers button",
-        ".nav-tabs a, .tab-player a, .tab-content a[href*='ep']",
+        ".nav-tabs a, .tab-player a, .tab-content a[href*='ep'], .tab-content button",
         ".movie-player a[data-src], .movie-player button[data-src], #player a[data-src], #player button[data-src]",
-        "[data-embed], [data-src], [data-video], [data-player], [data-href], [data-link], [data-iframe], [data-file], [data-ep-url], [data-lock-url]",
+        "[data-ep], [data-episode], [data-play], [data-embed], [data-src], [data-video], [data-player], [data-href], [data-link], [data-iframe], [data-file], [data-ep-url]",
         "a[onclick], button[onclick], li[onclick], span[onclick]",
       ).joinToString(", ")
 
-    val interactiveNodes = doc.select(tabAndEpSelectors)
+    val interactiveNodes = doc.select(tabAndEpSelectors).toMutableList()
+    // 4a. Also scan main content <a>/<button> whose visible text explicitly states an episode (e.g. "ตอนที่ 1", "EP 1", "EP.2")
+    // so sites like 123-hdr.com with plain links inside .entry-content / article are never missed!
+    val existingNodeSet = interactiveNodes.toHashSet()
+    val explicitEpTextRegex =
+      Regex("""(?:ตอนที่|ตอน|บทที่|(?<![a-zA-Z])(?:ep\.?|episode|s\d+\s*e))\s*0*\d{1,4}""", RegexOption.IGNORE_CASE)
+    for (candidate in doc.select("article a, main a, .entry-content a, .movie-content a, .post-content a, #content a, .player-box a, .single-content a, article button, main button")) {
+      if (candidate in existingNodeSet || isInsideExcludedSection(candidate)) continue
+      val txt = candidate.text().trim()
+      if (txt.length in 2..48 && explicitEpTextRegex.containsMatchIn(txt)) {
+        interactiveNodes.add(candidate)
+        existingNodeSet.add(candidate)
+      }
+    }
     for (node in interactiveNodes) {
       if (isInsideExcludedSection(node)) continue
       // Skip wrapper <li> if it contains an inner <a> or <button> we will also visit

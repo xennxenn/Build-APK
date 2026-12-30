@@ -107,10 +107,9 @@ import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.exoplayer.upstream.DefaultLoadErrorHandlingPolicy
 import androidx.media3.ui.AspectRatioFrameLayout
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.media3.ui.PlayerView
-import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.R
-import com.example.data.cast.CastRelayForegroundService
 import com.example.data.cast.CastTransportMode
 import com.example.data.cast.CastUiState
 import com.example.data.cast.ChromecastManager
@@ -126,10 +125,11 @@ import com.example.ui.components.CinemaBadge
 import com.example.ui.components.CinemaFilterChip
 import com.example.ui.components.InAppExtractorMode
 import com.example.ui.components.InAppStreamExtractorOverlay
-import com.example.ui.components.IpadVlcCastOverlay
 import com.example.ui.theme.CinemaCrimson
 import com.example.ui.theme.EmeraldLive
 import com.example.ui.theme.FocusRingWhite
+import com.example.ui.theme.GlassBorder
+import com.example.ui.theme.GlassSurface
 import com.example.ui.theme.ObsidianCard
 import com.example.ui.theme.ObsidianVoid
 import com.example.ui.theme.ProjectorGold
@@ -140,6 +140,7 @@ import com.example.ui.viewmodel.PlayerSession
 import java.net.UnknownHostException
 import java.util.Locale
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import okhttp3.OkHttpClient
 
 /**
@@ -284,20 +285,21 @@ fun CinemaPlayerScreen(
   var showControls by remember { mutableStateOf(true) }
   var showAspectPicker by remember { mutableStateOf(false) }
   var showQualityPicker by remember { mutableStateOf(false) }
-  var showIpadVlcCast by remember { mutableStateOf(false) }
-  val isIpadRelayActive by CastRelayForegroundService.isIpadRelayActive.collectAsStateWithLifecycle()
   var lastInteractionToken by remember { mutableIntStateOf(0) }
+  val playerCoroutineScope = rememberCoroutineScope()
+  val installedExternalPlayers = remember(context) { ExternalPlayerLauncher.queryInstalledVideoPlayers(context) }
+  var externalLaunchStatus by remember(session.currentSource.id, session.resolvedStream?.streamUrl) {
+    mutableStateOf<String?>(null)
+  }
 
   // Re-assert immersive fullscreen for local viewing, OR release screen wake-lock when casting
-  // to Chromecast / iPad VLC so the user can turn off their phone screen while streaming continues!
-  LaunchedEffect(activity, showControls, forceLandscapeInPlayer, isCasting, showIpadVlcCast, isIpadRelayActive) {
+  // to Chromecast so the user can turn off their phone screen while streaming continues!
+  LaunchedEffect(activity, showControls, forceLandscapeInPlayer, isCasting) {
     val w = activity?.window ?: return@LaunchedEffect
     val controller = WindowCompat.getInsetsController(w, w.decorView)
-    if (isCasting || showIpadVlcCast || isIpadRelayActive) {
+    if (isCasting) {
       w.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-      if (isCasting || showIpadVlcCast) {
-        controller.show(WindowInsetsCompat.Type.systemBars())
-      }
+      controller.show(WindowInsetsCompat.Type.systemBars())
     } else {
       w.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
       controller.systemBarsBehavior =
@@ -388,24 +390,26 @@ fun CinemaPlayerScreen(
   }
 
   // Auto-launch VLC / MX Player / Video Player Chooser when user selected an external player as default
-  LaunchedEffect(showExternalHandoffCard, resolved?.streamUrl) {
+  LaunchedEffect(showExternalHandoffCard, resolved?.streamUrl, preferredPlayer) {
     if (showExternalHandoffCard && resolved != null && !launchedExternalOnce) {
       launchedExternalOnce = true
-      ExternalPlayerLauncher.launchPreferredPlayer(
-        context = context,
-        okHttpClient = okHttpClient,
-        preference = preferredPlayer,
-        streamUrl = resolved.streamUrl,
-        title = "${session.detail.title} (${session.selectedTrack.shortBadge})",
-        headers = resolved.headers,
-        isHls = resolved.isHls,
-      )
+      val res =
+        ExternalPlayerLauncher.launchPreferredPlayer(
+          context = context,
+          okHttpClient = okHttpClient,
+          preference = preferredPlayer,
+          streamUrl = resolved.streamUrl,
+          title = "${session.detail.title} (${session.selectedTrack.shortBadge})",
+          headers = resolved.headers,
+          isHls = resolved.isHls,
+        )
+      externalLaunchStatus = res.message
     }
   }
 
-  // Auto-hide Cinema HUD after 5 seconds of inactivity during native playback (unless actively scrubbing or iPad Cast open)
-  LaunchedEffect(showControls, lastInteractionToken, isPlaying, useNativeExoPlayer, dpadHoldDirection, showIpadVlcCast) {
-    if (showControls && isPlaying && useNativeExoPlayer && dpadHoldDirection == 0 && !showIpadVlcCast) {
+  // Auto-hide Cinema HUD after 5 seconds of inactivity during native playback (unless actively scrubbing)
+  LaunchedEffect(showControls, lastInteractionToken, isPlaying, useNativeExoPlayer, dpadHoldDirection) {
+    if (showControls && isPlaying && useNativeExoPlayer && dpadHoldDirection == 0) {
       delay(5_000L)
       showControls = false
       showAspectPicker = false
@@ -745,9 +749,7 @@ fun CinemaPlayerScreen(
     }
 
   BackHandler {
-    if (showIpadVlcCast) {
-      showIpadVlcCast = false
-    } else if (showInAppExtractor) {
+    if (showInAppExtractor) {
       showInAppExtractor = false
     } else if (showControls && useNativeExoPlayer) {
       showControls = false
@@ -1017,7 +1019,7 @@ fun CinemaPlayerScreen(
       )
     }
 
-    // 2a. External Player Handoff Card
+    // 2a. External Player Handoff Card (Flat + Glassmorphism)
     if (showExternalHandoffCard && resolved != null && activeError == null) {
       Box(
         modifier =
@@ -1027,14 +1029,15 @@ fun CinemaPlayerScreen(
         contentAlignment = Alignment.Center,
       ) {
         Surface(
-          shape = RoundedCornerShape(22.dp),
-          color = ObsidianCard,
+          shape = RoundedCornerShape(14.dp),
+          color = GlassSurface,
+          border = androidx.compose.foundation.BorderStroke(1.dp, GlassBorder),
           modifier = Modifier.padding(24.dp),
         ) {
           Column(
-            modifier = Modifier.padding(28.dp),
+            modifier = Modifier.padding(24.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(16.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp),
           ) {
             Text(
               text = session.detail.title,
@@ -1045,7 +1048,9 @@ fun CinemaPlayerScreen(
               overflow = TextOverflow.Ellipsis,
             )
             Text(
-              text = "ส่งสตรีมวิดีโอไปยัง ${preferredPlayer.displayName} แล้ว คุณสามารถเลือกเปิดด้วยแอปเล่นวิดีโออื่นหรือกลับมาเล่นในแอปได้:",
+              text =
+                externalLaunchStatus
+                  ?: "กำลังเปิดวิดีโอด้วย ${preferredPlayer.displayName} — แตะแอปด้านล่างเพื่อเปิดสตรีมทันที:",
               style = MaterialTheme.typography.bodyMedium,
               color = MaterialTheme.colorScheme.onSurfaceVariant,
               textAlign = TextAlign.Center,
@@ -1054,60 +1059,62 @@ fun CinemaPlayerScreen(
               horizontalArrangement = Arrangement.spacedBy(10.dp, Alignment.CenterHorizontally),
               verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
-              CinemaActionButton(
-                text = "เปิดด้วย VLC",
-                icon = Icons.Rounded.Cast,
-                primary = true,
-                onClick = {
-                  ExternalPlayerLauncher.openInVlc(
-                    context = context,
-                    okHttpClient = okHttpClient,
-                    streamUrl = resolved.streamUrl,
-                    title = "${session.detail.title} (${session.selectedTrack.shortBadge})",
-                    headers = resolved.headers,
-                    isHls = resolved.isHls,
+              if (installedExternalPlayers.isNotEmpty()) {
+                installedExternalPlayers.forEachIndexed { idx, app ->
+                  CinemaActionButton(
+                    text = "เปิดด้วย ${app.label}",
+                    icon = Icons.Rounded.OpenInNew,
+                    primary = idx == 0,
+                    onClick = {
+                      playerCoroutineScope.launch {
+                        val res =
+                          ExternalPlayerLauncher.launchInstalledApp(
+                            context = context,
+                            okHttpClient = okHttpClient,
+                            app = app,
+                            streamUrl = resolved.streamUrl,
+                            title = "${session.detail.title} (${session.selectedTrack.shortBadge})",
+                            headers = resolved.headers,
+                            isHls = resolved.isHls,
+                          )
+                        externalLaunchStatus = res.message
+                      }
+                    },
+                    modifier =
+                      Modifier.then(
+                        if (idx == 0) Modifier.focusRequester(handoffFocusRequester) else Modifier
+                      ).testTag("player_handoff_app_$idx"),
                   )
-                },
-                modifier = Modifier.focusRequester(handoffFocusRequester).testTag("player_handoff_vlc"),
-              )
+                }
+              }
               CinemaActionButton(
-                text = "เปิดด้วย MX Player",
-                icon = Icons.Rounded.Cast,
-                primary = false,
+                text = "เลือกแอปเล่นวิดีโอทั้งหมด",
+                icon = Icons.Rounded.OpenInNew,
+                primary = installedExternalPlayers.isEmpty(),
                 onClick = {
-                  ExternalPlayerLauncher.openInMxPlayer(
-                    context = context,
-                    okHttpClient = okHttpClient,
-                    streamUrl = resolved.streamUrl,
-                    title = "${session.detail.title} (${session.selectedTrack.shortBadge})",
-                    headers = resolved.headers,
-                    isHls = resolved.isHls,
-                  )
+                  playerCoroutineScope.launch {
+                    val playableUrl =
+                      ExternalPlayerLauncher.preparePlayableUrl(
+                        okHttpClient = okHttpClient,
+                        streamUrl = resolved.streamUrl,
+                        headers = resolved.headers,
+                        isHls = resolved.isHls,
+                      )
+                    val res =
+                      ExternalPlayerLauncher.openWithChooser(
+                        context = context,
+                        playableUrl = playableUrl,
+                        title = "${session.detail.title} (${session.selectedTrack.shortBadge})",
+                        headers = resolved.headers,
+                        isHls = resolved.isHls,
+                      )
+                    externalLaunchStatus = res.message
+                  }
                 },
-                modifier = Modifier.testTag("player_handoff_mx"),
-              )
-              CinemaActionButton(
-                text = "เลือกแอปเล่นวิดีโออื่น",
-                icon = Icons.Rounded.Cast,
-                primary = false,
-                onClick = {
-                  ExternalPlayerLauncher.openWithChooser(
-                    context = context,
-                    okHttpClient = okHttpClient,
-                    streamUrl = resolved.streamUrl,
-                    title = "${session.detail.title} (${session.selectedTrack.shortBadge})",
-                    headers = resolved.headers,
-                    isHls = resolved.isHls,
-                  )
-                },
-                modifier = Modifier.testTag("player_handoff_chooser"),
-              )
-              CinemaActionButton(
-                text = "ส่งไป iPad / VLC",
-                icon = Icons.Rounded.TabletMac,
-                primary = false,
-                onClick = { showIpadVlcCast = true },
-                modifier = Modifier.testTag("player_handoff_ipad_vlc"),
+                modifier =
+                  Modifier.then(
+                    if (installedExternalPlayers.isEmpty()) Modifier.focusRequester(handoffFocusRequester) else Modifier
+                  ).testTag("player_handoff_chooser"),
               )
               CinemaActionButton(
                 text = "เล่นในแอป (ExoPlayer)",
@@ -1322,14 +1329,24 @@ fun CinemaPlayerScreen(
                   icon = Icons.Rounded.Cast,
                   primary = focusOnVlc,
                   onClick = {
-                    ExternalPlayerLauncher.openWithChooser(
-                      context = context,
-                      okHttpClient = okHttpClient,
-                      streamUrl = resolved.streamUrl,
-                      title = "${session.detail.title} (${session.selectedTrack.shortBadge})",
-                      headers = resolved.headers,
-                      isHls = resolved.isHls,
-                    )
+                    playerCoroutineScope.launch {
+                      val playableUrl =
+                        ExternalPlayerLauncher.preparePlayableUrl(
+                          okHttpClient = okHttpClient,
+                          streamUrl = resolved.streamUrl,
+                          headers = resolved.headers,
+                          isHls = resolved.isHls,
+                        )
+                      val res =
+                        ExternalPlayerLauncher.openWithChooser(
+                          context = context,
+                          playableUrl = playableUrl,
+                          title = "${session.detail.title} (${session.selectedTrack.shortBadge})",
+                          headers = resolved.headers,
+                          isHls = resolved.isHls,
+                        )
+                      osdFeedbackText = res.message
+                    }
                   },
                   modifier =
                     Modifier.then(
@@ -1518,23 +1535,7 @@ fun CinemaPlayerScreen(
             }
             if (resolved != null && resolved.isDirectMedia) {
               CinemaActionButton(
-                text = if (isIpadRelayActive) "กำลังส่ง iPad" else "iPad / VLC",
-                icon = Icons.Rounded.TabletMac,
-                primary = false,
-                selected = isIpadRelayActive,
-                onClick = {
-                  lastInteractionToken++
-                  exoPlayer?.pause()
-                  val (pos, dur) = currentPosAndDur()
-                  if (pos > 0L) {
-                    onSaveProgress(pos, dur)
-                  }
-                  showIpadVlcCast = true
-                },
-                modifier = Modifier.testTag("player_hud_ipad_vlc_button"),
-              )
-              CinemaActionButton(
-                text = "VLC / MX",
+                text = "แอปภายนอก",
                 icon = Icons.Rounded.OpenInNew,
                 primary = false,
                 onClick = {
@@ -1543,14 +1544,24 @@ fun CinemaPlayerScreen(
                   if (pos > 0L) {
                     onSaveProgress(pos, dur)
                   }
-                  ExternalPlayerLauncher.openWithChooser(
-                    context = context,
-                    okHttpClient = okHttpClient,
-                    streamUrl = resolved.streamUrl,
-                    title = "${session.detail.title} (${session.selectedTrack.shortBadge})",
-                    headers = resolved.headers,
-                    isHls = resolved.isHls,
-                  )
+                  playerCoroutineScope.launch {
+                    val playableUrl =
+                      ExternalPlayerLauncher.preparePlayableUrl(
+                        okHttpClient = okHttpClient,
+                        streamUrl = resolved.streamUrl,
+                        headers = resolved.headers,
+                        isHls = resolved.isHls,
+                      )
+                    val res =
+                      ExternalPlayerLauncher.openWithChooser(
+                        context = context,
+                        playableUrl = playableUrl,
+                        title = "${session.detail.title} (${session.selectedTrack.shortBadge})",
+                        headers = resolved.headers,
+                        isHls = resolved.isHls,
+                      )
+                    osdFeedbackText = res.message
+                  }
                 },
                 modifier = Modifier.testTag("player_hud_external_player_button"),
               )
@@ -1822,26 +1833,6 @@ fun CinemaPlayerScreen(
           onClose = { showInAppExtractor = false },
         )
       }
-    }
-
-    // 8. Android -> iPad / VLC Smart Cast Overlay (4G/5G Direct + Wi-Fi/Hotspot/Tailscale Relay with QR Code)
-    if (showIpadVlcCast && resolved != null && resolved.isDirectMedia) {
-      IpadVlcCastOverlay(
-        title = session.detail.title,
-        episodeLabel = session.currentSource.episodeLabel,
-        streamUrl = resolved.streamUrl,
-        headers = resolved.headers,
-        isHls = resolved.isHls,
-        okHttpClient = okHttpClient,
-        onStopRelayAndClose = {
-          CastRelayForegroundService.stop(context)
-          showIpadVlcCast = false
-          osdFeedbackText = "หยุดส่งสตรีมไป iPad แล้ว"
-        },
-        onClose = {
-          showIpadVlcCast = false
-        },
-      )
     }
   }
 }

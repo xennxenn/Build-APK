@@ -137,12 +137,28 @@ import com.example.ui.screens.SettingsScreen
 import com.example.ui.screens.SiteProfilesScreen
 import com.example.ui.theme.CinemaCrimson
 import com.example.ui.theme.CineBeamTheme
+import androidx.compose.material.icons.filled.Bookmark
+import androidx.compose.material.icons.filled.Home
+import androidx.compose.material.icons.filled.LiveTv
+import androidx.compose.material.icons.filled.Public
+import androidx.compose.material.icons.filled.Tune
+import androidx.compose.material.icons.filled.VideoLibrary
+import androidx.compose.material.icons.outlined.BookmarkBorder
+import androidx.compose.material.icons.outlined.Public
+import androidx.compose.material.icons.outlined.Tune
+import androidx.compose.material.icons.outlined.VideoLibrary
+import androidx.compose.material3.HorizontalDivider
 import com.example.ui.theme.EmeraldLive
 import com.example.ui.theme.FocusRingWhite
+import com.example.ui.theme.GlassBarSurface
+import com.example.ui.theme.GlassBorder
+import com.example.ui.theme.GlassSurface
+import com.example.ui.theme.GlassSurfaceAction
 import com.example.ui.theme.ObsidianCard
 import com.example.ui.theme.ObsidianSurface
 import com.example.ui.theme.ObsidianVoid
 import com.example.ui.theme.ProjectorGold
+import com.example.ui.theme.TheaterMuted
 import com.example.ui.theme.TheaterSilver
 import com.example.ui.theme.TheaterSnow
 import com.example.ui.viewmodel.CineBeamViewModel
@@ -179,14 +195,14 @@ private val SIDE_NAV_DESTINATIONS =
     NavDestination(
       tab = PrimaryTab.HOME,
       labelRes = R.string.nav_home,
-      selectedIcon = Icons.Rounded.Home,
+      selectedIcon = Icons.Filled.Home,
       unselectedIcon = Icons.Outlined.Home,
       tag = "nav_home",
     ),
     NavDestination(
       tab = PrimaryTab.LIVE_TV,
       labelRes = R.string.nav_live_tv,
-      selectedIcon = Icons.Rounded.LiveTv,
+      selectedIcon = Icons.Filled.LiveTv,
       unselectedIcon = Icons.Outlined.LiveTv,
       tag = "nav_live_tv",
     ),
@@ -200,29 +216,29 @@ private val SIDE_NAV_DESTINATIONS =
     NavDestination(
       tab = PrimaryTab.FAVORITES,
       labelRes = R.string.nav_favorites,
-      selectedIcon = Icons.Rounded.Favorite,
-      unselectedIcon = Icons.Outlined.FavoriteBorder,
+      selectedIcon = Icons.Filled.Bookmark,
+      unselectedIcon = Icons.Outlined.BookmarkBorder,
       tag = "nav_favorites",
     ),
     NavDestination(
       tab = PrimaryTab.HISTORY,
       labelRes = R.string.nav_history,
-      selectedIcon = Icons.Rounded.History,
-      unselectedIcon = Icons.Outlined.History,
+      selectedIcon = Icons.Filled.VideoLibrary,
+      unselectedIcon = Icons.Outlined.VideoLibrary,
       tag = "nav_history",
     ),
     NavDestination(
       tab = PrimaryTab.PROFILES,
       labelRes = R.string.nav_profiles,
-      selectedIcon = Icons.Rounded.Language,
-      unselectedIcon = Icons.Outlined.Language,
+      selectedIcon = Icons.Filled.Public,
+      unselectedIcon = Icons.Outlined.Public,
       tag = "nav_profiles",
     ),
     NavDestination(
       tab = PrimaryTab.SETTINGS,
       labelRes = R.string.nav_settings,
-      selectedIcon = Icons.Rounded.Settings,
-      unselectedIcon = Icons.Outlined.Settings,
+      selectedIcon = Icons.Filled.Tune,
+      unselectedIcon = Icons.Outlined.Tune,
       tag = "nav_settings",
     ),
   )
@@ -232,14 +248,14 @@ private val COMPACT_BOTTOM_DESTINATIONS =
     NavDestination(
       tab = PrimaryTab.HOME,
       labelRes = R.string.nav_home,
-      selectedIcon = Icons.Rounded.Home,
+      selectedIcon = Icons.Filled.Home,
       unselectedIcon = Icons.Outlined.Home,
       tag = "bottom_nav_home",
     ),
     NavDestination(
       tab = PrimaryTab.LIVE_TV,
       labelRes = R.string.nav_live_tv,
-      selectedIcon = Icons.Rounded.LiveTv,
+      selectedIcon = Icons.Filled.LiveTv,
       unselectedIcon = Icons.Outlined.LiveTv,
       tag = "bottom_nav_live_tv",
     ),
@@ -253,15 +269,15 @@ private val COMPACT_BOTTOM_DESTINATIONS =
     NavDestination(
       tab = PrimaryTab.HISTORY,
       labelRes = R.string.nav_history,
-      selectedIcon = Icons.Rounded.History,
-      unselectedIcon = Icons.Outlined.History,
+      selectedIcon = Icons.Filled.VideoLibrary,
+      unselectedIcon = Icons.Outlined.VideoLibrary,
       tag = "bottom_nav_history",
     ),
     NavDestination(
       tab = PrimaryTab.SETTINGS,
       labelRes = R.string.nav_settings,
-      selectedIcon = Icons.Rounded.Settings,
-      unselectedIcon = Icons.Outlined.Settings,
+      selectedIcon = Icons.Filled.Tune,
+      unselectedIcon = Icons.Outlined.Tune,
       tag = "bottom_nav_settings",
     ),
   )
@@ -351,22 +367,21 @@ fun DooTVApp(
     modifier =
       Modifier.fillMaxSize()
         .background(
-          Brush.radialGradient(
-            colors = listOf(Color(0xFF151824), ObsidianVoid),
-            radius = 1600f,
+          Brush.verticalGradient(
+            colors = listOf(Color(0xFF160B0E), ObsidianVoid, ObsidianVoid),
           )
         )
   ) {
     val isWideLayout = maxWidth >= 600.dp
 
-    // 0. Automatic Fullscreen In-App Cloudflare Verification Overlay
+    // 0. Automatic Fullscreen In-App Verification Overlay
     val pendingCfUrl = cloudflareVerifyUrl
     if (pendingCfUrl != null && playerSession == null) {
       Box(modifier = Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing)) {
         InAppStreamExtractorOverlay(
           targetUrl = pendingCfUrl,
           refererUrl = pendingCfUrl,
-          title = "กำลังปลดล็อก Cloudflare อัตโนมัติ • ${activeProfile?.name ?: "DooTV"}",
+          title = "กำลังเชื่อมต่อเว็บไซต์อัตโนมัติ • ${activeProfile?.name ?: "DooTV"}",
           mode = InAppExtractorMode.VERIFY_CLOUDFLARE_SITE,
           onCloudflareVerified = { viewModel.onCloudflareSiteVerified() },
           onClose = { viewModel.dismissCloudflareVerify() },
@@ -565,9 +580,11 @@ fun DooTVApp(
                   onDisconnect = { castManager.disconnect() },
                 )
               }
+              HorizontalDivider(thickness = 1.dp, color = GlassBorder)
               NavigationBar(
-                containerColor = ObsidianSurface,
+                containerColor = GlassBarSurface,
                 contentColor = TheaterSnow,
+                tonalElevation = 0.dp,
                 windowInsets = WindowInsets.navigationBars,
               ) {
                 COMPACT_BOTTOM_DESTINATIONS.forEach { dest ->
@@ -579,11 +596,14 @@ fun DooTVApp(
                       Icon(
                         imageVector = if (selected) dest.selectedIcon else dest.unselectedIcon,
                         contentDescription = stringResource(dest.labelRes),
+                        modifier = Modifier.size(24.dp),
                       )
                     },
                     label = {
                       Text(
                         text = stringResource(dest.labelRes),
+                        style = MaterialTheme.typography.labelSmall,
+                        fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                       )
@@ -592,9 +612,9 @@ fun DooTVApp(
                       NavigationBarItemDefaults.colors(
                         selectedIconColor = TheaterSnow,
                         selectedTextColor = TheaterSnow,
-                        indicatorColor = CinemaCrimson,
-                        unselectedIconColor = TheaterSilver,
-                        unselectedTextColor = TheaterSilver,
+                        indicatorColor = Color.Transparent,
+                        unselectedIconColor = TheaterMuted,
+                        unselectedTextColor = TheaterMuted,
                       ),
                     modifier = Modifier.testTag(dest.tag),
                   )
@@ -638,95 +658,99 @@ private fun CompactTopBar(
   onOpenProfiles: () -> Unit,
 ) {
   Surface(
-    color = ObsidianSurface.copy(alpha = 0.96f),
+    color = GlassBarSurface,
     modifier = Modifier.fillMaxWidth(),
   ) {
-    Row(
-      modifier =
-        Modifier.fillMaxWidth()
-          .statusBarsPadding()
-          .padding(horizontal = 8.dp, vertical = 6.dp),
-      verticalAlignment = Alignment.CenterVertically,
-      horizontalArrangement = Arrangement.SpaceBetween,
-    ) {
+    Column(modifier = Modifier.fillMaxWidth()) {
       Row(
+        modifier =
+          Modifier.fillMaxWidth()
+            .statusBarsPadding()
+            .padding(horizontal = 10.dp, vertical = 6.dp),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        horizontalArrangement = Arrangement.SpaceBetween,
       ) {
-        CinemaRemoteIconButton(
-          icon = Icons.Rounded.Menu,
-          contentDescription = stringResource(R.string.nav_categories),
-          containerColor = ObsidianCard,
-          onClick = onOpenDrawer,
-          modifier = Modifier.testTag("compact_menu_drawer_button"),
-        )
-        Image(
-          painter = painterResource(id = R.drawable.ic_cinebeam_mark),
-          contentDescription = stringResource(R.string.app_name),
-          modifier = Modifier.size(30.dp).clip(RoundedCornerShape(8.dp)),
-        )
-        Text(
-          text = stringResource(R.string.app_name),
-          style = MaterialTheme.typography.titleMedium,
-          color = TheaterSnow,
-          fontWeight = FontWeight.Bold,
-          maxLines = 1,
-        )
-      }
-
-      Row(
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(6.dp),
-      ) {
-        if (castState.isCastSupported) {
+        Row(
+          verticalAlignment = Alignment.CenterVertically,
+          horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
           CinemaRemoteIconButton(
-            icon = if (castState.isConnected) Icons.Rounded.CastConnected else Icons.Rounded.Cast,
-            contentDescription =
-              if (castState.isConnected) "กำลังเชื่อมต่อ ${castState.connectedDeviceName}"
-              else "ส่งภาพขึ้นทีวี (Chromecast)",
-            containerColor = if (castState.isConnected) EmeraldLive.copy(alpha = 0.24f) else ObsidianCard,
-            iconTint = if (castState.isConnected) EmeraldLive else TheaterSnow,
-            onClick = onOpenCastPicker,
-            modifier = Modifier.testTag("compact_cast_button"),
+            icon = Icons.Rounded.Menu,
+            contentDescription = stringResource(R.string.nav_categories),
+            containerColor = GlassSurfaceAction,
+            onClick = onOpenDrawer,
+            modifier = Modifier.testTag("compact_menu_drawer_button"),
+          )
+          Image(
+            painter = painterResource(id = R.drawable.ic_cinebeam_mark),
+            contentDescription = stringResource(R.string.app_name),
+            modifier = Modifier.size(28.dp).clip(RoundedCornerShape(6.dp)),
+          )
+          Text(
+            text = stringResource(R.string.app_name),
+            style = MaterialTheme.typography.titleMedium,
+            color = CinemaCrimson,
+            fontWeight = FontWeight.Black,
+            maxLines = 1,
           )
         }
 
-        val pillInteraction = remember { MutableInteractionSource() }
-        val isPillFocused by pillInteraction.collectIsFocusedAsState()
-        Surface(
-          onClick = onOpenProfiles,
-          interactionSource = pillInteraction,
-          shape = RoundedCornerShape(50),
-          color = ObsidianCard,
-          border =
-            BorderStroke(
-              width = if (isPillFocused) 2.dp else 1.dp,
-              color = if (isPillFocused) FocusRingWhite else Color.White.copy(alpha = 0.14f),
-            ),
-          modifier = Modifier.height(48.dp).testTag("compact_profile_pill"),
+        Row(
+          verticalAlignment = Alignment.CenterVertically,
+          horizontalArrangement = Arrangement.spacedBy(6.dp),
         ) {
-          Row(
-            modifier = Modifier.padding(horizontal = 10.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
+          if (castState.isCastSupported) {
+            CinemaRemoteIconButton(
+              icon = if (castState.isConnected) Icons.Rounded.CastConnected else Icons.Rounded.Cast,
+              contentDescription =
+                if (castState.isConnected) "กำลังเชื่อมต่อ ${castState.connectedDeviceName}"
+                else "ส่งภาพขึ้นทีวี (Chromecast)",
+              containerColor = if (castState.isConnected) EmeraldLive.copy(alpha = 0.22f) else GlassSurfaceAction,
+              iconTint = if (castState.isConnected) EmeraldLive else TheaterSnow,
+              onClick = onOpenCastPicker,
+              modifier = Modifier.testTag("compact_cast_button"),
+            )
+          }
+
+          val pillInteraction = remember { MutableInteractionSource() }
+          val isPillFocused by pillInteraction.collectIsFocusedAsState()
+          Surface(
+            onClick = onOpenProfiles,
+            interactionSource = pillInteraction,
+            shape = RoundedCornerShape(8.dp),
+            color = GlassSurfaceAction,
+            border =
+              BorderStroke(
+                width = if (isPillFocused) 1.5.dp else 1.dp,
+                color = if (isPillFocused) FocusRingWhite else GlassBorder,
+              ),
+            modifier = Modifier.height(48.dp).testTag("compact_profile_pill"),
           ) {
-            Box(modifier = Modifier.size(8.dp).clip(CircleShape).background(EmeraldLive))
-            Text(
-              text = activeProfile?.name ?: "037-HDDMovies",
-              style = MaterialTheme.typography.labelMedium,
-              color = TheaterSnow,
-              maxLines = 1,
-              overflow = TextOverflow.Ellipsis,
-            )
-            Icon(
-              imageVector = Icons.Rounded.ChevronRight,
-              contentDescription = null,
-              tint = TheaterSilver,
-              modifier = Modifier.size(16.dp),
-            )
+            Row(
+              modifier = Modifier.padding(horizontal = 10.dp),
+              verticalAlignment = Alignment.CenterVertically,
+              horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+              Box(modifier = Modifier.size(7.dp).clip(CircleShape).background(EmeraldLive))
+              Text(
+                text = activeProfile?.name ?: "037-HDDMovies",
+                style = MaterialTheme.typography.labelMedium,
+                color = TheaterSnow,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+              )
+              Icon(
+                imageVector = Icons.Rounded.ChevronRight,
+                contentDescription = null,
+                tint = TheaterSilver,
+                modifier = Modifier.size(16.dp),
+              )
+            }
           }
         }
       }
+      HorizontalDivider(thickness = 1.dp, color = GlassBorder)
     }
   }
 }
@@ -753,7 +777,7 @@ private fun DooTVSidePanel(
   LazyColumn(
     modifier =
       modifier
-        .background(ObsidianSurface.copy(alpha = 0.96f))
+        .background(GlassBarSurface)
         .testTag("dootv_side_panel"),
     contentPadding = PaddingValues(horizontal = 12.dp, vertical = 14.dp),
     verticalArrangement = Arrangement.spacedBy(6.dp),

@@ -2,9 +2,14 @@ package com.example.data.cast
 
 import android.content.Context
 import android.net.Uri
+import android.net.nsd.NsdManager
+import android.net.nsd.NsdServiceInfo
+import android.net.wifi.WifiManager
 import android.util.Log
+import androidx.core.content.ContextCompat
 import androidx.mediarouter.media.MediaRouteSelector
 import androidx.mediarouter.media.MediaRouter
+import com.google.android.gms.cast.CastDevice
 import com.google.android.gms.cast.CastMediaControlIntent
 import com.google.android.gms.cast.MediaInfo
 import com.google.android.gms.cast.MediaLoadRequestData
@@ -46,7 +51,9 @@ enum class CastTransportMode(val label: String) {
 data class CastUiState(
   val isCastSupported: Boolean = false,
   val isScanning: Boolean = false,
+  val scanTimedOut: Boolean = false,
   val devices: List<CastDeviceItem> = emptyList(),
+  val mdnsHintNames: List<String> = emptyList(),
   val isConnecting: Boolean = false,
   val isConnected: Boolean = false,
   val connectedDeviceName: String = "",
@@ -65,11 +72,12 @@ data class CastUiState(
 /**
  * Unified Google Cast / Chromecast controller built on CastContext + MediaRouter + RemoteMediaClient.
  *
- * - Gracefully degrades on devices without Google Play Services (e.g. AOSP projectors) without crashing.
- * - Discovers Chromecast / Google TV / Android TV devices on Wi-Fi via Jetpack MediaRouter.
- * - Automatically picks Direct-to-TV when the stream has open CORS + no custom headers, or routes
- *   seamlessly through CastStreamRelayServer + CastRelayForegroundService so even protected movie
- *   streams play smoothly on the TV while the phone screen is turned off.
+ * Discovery fixes:
+ * - Uses async CastContext.getSharedInstance(context, executor) & castContext.mergedSelector.
+ * - Keeps passive CALLBACK_FLAG_REQUEST_DISCOVERY active so TVs are pre-discovered before dialog open.
+ * - Acquires WifiManager.MulticastLock + runs NsdManager `_googlecast._tcp.` mDNS wake-up during active scan
+ *   so Android ROMs (Samsung/Xiaomi/Oppo/Pixel) do not drop Chromecast mDNS discovery packets.
+ * - Applies a clean 14-second scan window instead of spinning indefinitely.
  */
 class ChromecastManager private constructor(private val appContext: Context) {
 
@@ -83,8 +91,13 @@ class ChromecastManager private constructor(private val appContext: Context) {
   private var mediaRouter: MediaRouter? = null
   private var routeSelector: MediaRouteSelector? = null
   private var positionPollJob: Job? = null
+  private var scanPollJob: Job? = null
   private var lastLoadedUrl: String? = null
   private var activeRemoteClient: RemoteMediaClient? = null
+  private var multicastLock: WifiManager.MulticastLock? = null
+  private var nsdManager: NsdManager? = null
+  private var nsdDiscoveryListener: NsdManager.DiscoveryListener? = null
+  private var isActiveScanning = false
 
   private val remoteClientCallback =
     object : RemoteMediaClient.Callback() {
@@ -180,18 +193,43 @@ class ChromecastManager private constructor(private val appContext: Context) {
   }
 
   private fun initializeCastFramework() {
+    val mainExecutor = ContextCompat.getMainExecutor(appContext)
     runCatching {
-      val ctx = CastContext.getSharedInstance(appContext)
+      CastContext.getSharedInstance(appContext, mainExecutor)
+        .addOnSuccessListener(mainExecutor) { ctx ->
+          onCastContextReady(ctx)
+        }
+        .addOnFailureListener(mainExecutor) { err ->
+          Log.w(TAG, "Async CastContext init failed, attempting fallback: ${err.message}")
+          @Suppress("DEPRECATION")
+          val fallbackCtx = runCatching { CastContext.getSharedInstance(appContext) }.getOrNull()
+          if (fallbackCtx != null) {
+            onCastContextReady(fallbackCtx)
+          } else {
+            _state.update { it.copy(isCastSupported = false) }
+          }
+        }
+    }.onFailure { err ->
+      Log.w(TAG, "Google Cast SDK unavailable on this device: ${err.message}")
+      _state.update { it.copy(isCastSupported = false) }
+    }
+  }
+
+  private fun onCastContextReady(ctx: CastContext) {
+    runCatching {
       val mgr = ctx.sessionManager
       val router = MediaRouter.getInstance(appContext)
-      val selector =
+      val selectorBuilder =
         MediaRouteSelector.Builder()
           .addControlCategory(
             CastMediaControlIntent.categoryForCast(
               CastMediaControlIntent.DEFAULT_MEDIA_RECEIVER_APPLICATION_ID
             )
           )
-          .build()
+      ctx.mergedSelector?.let { merged ->
+        selectorBuilder.addSelector(merged)
+      }
+      val selector = selectorBuilder.build()
 
       castContext = ctx
       sessionManager = mgr
@@ -199,35 +237,160 @@ class ChromecastManager private constructor(private val appContext: Context) {
       routeSelector = selector
 
       mgr.addSessionManagerListener(sessionListener, CastSession::class.java)
+      // Keep passive discovery active so MediaRouter pre-populates Cast devices immediately
+      router.removeCallback(routerCallback)
+      router.addCallback(selector, routerCallback, MediaRouter.CALLBACK_FLAG_REQUEST_DISCOVERY)
+
       _state.update { it.copy(isCastSupported = true) }
 
-      // Re-attach immediately if a Cast session is already running in background
       mgr.currentCastSession?.takeIf { it.isConnected }?.let { existing ->
         attachSession(existing)
       }
       refreshDiscoveredDevices()
+
+      // If UI already requested active discovery while CastContext was initializing, start immediately
+      if (isActiveScanning) {
+        startDiscovery()
+      }
     }.onFailure { err ->
-      Log.w(TAG, "Google Cast SDK unavailable on this device: ${err.message}")
+      Log.w(TAG, "Failed to bind CastContext: ${err.message}")
       _state.update { it.copy(isCastSupported = false) }
     }
   }
 
   fun startDiscovery() {
-    val router = mediaRouter ?: return
-    val selector = routeSelector ?: return
+    isActiveScanning = true
+    val router = mediaRouter
+    val selector = routeSelector
+    if (router == null || selector == null) {
+      _state.update { it.copy(isScanning = true, scanTimedOut = false, errorMessage = null) }
+      initializeCastFramework()
+      return
+    }
+
+    acquireMulticastLock()
+    startMdnsWakeupScan()
+
     runCatching {
       router.removeCallback(routerCallback)
-      router.addCallback(selector, routerCallback, MediaRouter.CALLBACK_FLAG_PERFORM_ACTIVE_SCAN)
-      _state.update { it.copy(isScanning = true, errorMessage = null) }
+      router.addCallback(
+        selector,
+        routerCallback,
+        MediaRouter.CALLBACK_FLAG_REQUEST_DISCOVERY or MediaRouter.CALLBACK_FLAG_PERFORM_ACTIVE_SCAN,
+      )
+      _state.update {
+        it.copy(
+          isScanning = true,
+          scanTimedOut = false,
+          errorMessage = null,
+        )
+      }
       refreshDiscoveredDevices()
     }
+
+    // Poll MediaRouter routes for 14 seconds and stop spinning gracefully if nothing responds
+    scanPollJob?.cancel()
+    scanPollJob =
+      scope.launch {
+        repeat(14) {
+          delay(1_000L)
+          refreshDiscoveredDevices()
+          if (_state.value.devices.isNotEmpty()) {
+            _state.update { it.copy(isScanning = false, scanTimedOut = false) }
+            return@launch
+          }
+        }
+        refreshDiscoveredDevices()
+        _state.update { current ->
+          current.copy(
+            isScanning = false,
+            scanTimedOut = current.devices.isEmpty(),
+          )
+        }
+      }
   }
 
   fun stopDiscovery() {
-    val router = mediaRouter ?: return
+    isActiveScanning = false
+    scanPollJob?.cancel()
+    scanPollJob = null
+    stopMdnsWakeupScan()
+    releaseMulticastLock()
+
+    val router = mediaRouter
+    val selector = routeSelector
+    if (router != null && selector != null) {
+      runCatching {
+        // Downgrade back to low-power passive discovery so Cast devices stay warm for next open
+        router.removeCallback(routerCallback)
+        router.addCallback(selector, routerCallback, MediaRouter.CALLBACK_FLAG_REQUEST_DISCOVERY)
+      }
+    }
+    _state.update { it.copy(isScanning = false) }
+  }
+
+  private fun acquireMulticastLock() {
     runCatching {
-      router.removeCallback(routerCallback)
-      _state.update { it.copy(isScanning = false) }
+      if (multicastLock == null) {
+        val wm = appContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager ?: return
+        multicastLock =
+          wm.createMulticastLock("DooTV:CastMulticastLock").apply {
+            setReferenceCounted(false)
+          }
+      }
+      if (multicastLock?.isHeld == false) {
+        multicastLock?.acquire()
+      }
+    }
+  }
+
+  private fun releaseMulticastLock() {
+    runCatching {
+      if (multicastLock?.isHeld == true) {
+        multicastLock?.release()
+      }
+    }
+  }
+
+  private fun startMdnsWakeupScan() {
+    stopMdnsWakeupScan()
+    runCatching {
+      val mgr = appContext.getSystemService(Context.NSD_SERVICE) as? NsdManager ?: return
+      nsdManager = mgr
+      val listener =
+        object : NsdManager.DiscoveryListener {
+          override fun onDiscoveryStarted(regType: String) {}
+          override fun onServiceFound(serviceInfo: NsdServiceInfo) {
+            val cleanName = serviceInfo.serviceName.orEmpty().trim()
+            if (cleanName.isNotBlank()) {
+              scope.launch {
+                _state.update { current ->
+                  val updated = (current.mdnsHintNames + cleanName).distinct().take(6)
+                  current.copy(mdnsHintNames = updated)
+                }
+                refreshDiscoveredDevices()
+              }
+            }
+          }
+
+          override fun onServiceLost(serviceInfo: NsdServiceInfo) {}
+          override fun onDiscoveryStopped(serviceType: String) {}
+          override fun onStartDiscoveryFailed(serviceType: String, errorCode: Int) {
+            stopMdnsWakeupScan()
+          }
+
+          override fun onStopDiscoveryFailed(serviceType: String, errorCode: Int) {}
+        }
+      nsdDiscoveryListener = listener
+      mgr.discoverServices("_googlecast._tcp.", NsdManager.PROTOCOL_DNS_SD, listener)
+    }
+  }
+
+  private fun stopMdnsWakeupScan() {
+    val listener = nsdDiscoveryListener ?: return
+    nsdDiscoveryListener = null
+    runCatching {
+      nsdManager?.stopServiceDiscovery(listener)
     }
   }
 
@@ -237,20 +400,39 @@ class ChromecastManager private constructor(private val appContext: Context) {
     val routes =
       router.routes
         .filter { route ->
-          !route.isDefault &&
-            route.isEnabled &&
-            route.matchesSelector(selector)
+          if (route.isDefault || !route.isEnabled) return@filter false
+          val matchesSelector = route.matchesSelector(selector)
+          val hasCastDevice =
+            runCatching { CastDevice.getFromBundle(route.extras) != null }.getOrDefault(false)
+          val isRemoteCastRoute =
+            route.playbackType == MediaRouter.RouteInfo.PLAYBACK_TYPE_REMOTE &&
+              route.connectionState != MediaRouter.RouteInfo.CONNECTION_STATE_DISCONNECTED ||
+              route.playbackType == MediaRouter.RouteInfo.PLAYBACK_TYPE_REMOTE
+          matchesSelector || hasCastDevice || isRemoteCastRoute
         }
         .map { route ->
+          val castDevice = runCatching { CastDevice.getFromBundle(route.extras) }.getOrNull()
+          val friendlyName =
+            castDevice?.friendlyName?.takeIf { it.isNotBlank() }
+              ?: route.name.orEmpty().ifBlank { "Chromecast TV" }
+          val desc =
+            route.description.orEmpty().ifBlank {
+              castDevice?.modelName.orEmpty().ifBlank { "Google Cast / Android TV" }
+            }
           CastDeviceItem(
             routeId = route.id,
-            name = route.name.orEmpty().ifBlank { "Chromecast TV" },
-            description = route.description.orEmpty(),
+            name = friendlyName,
+            description = desc,
             isSelected = route.isSelected,
           )
         }
         .distinctBy { it.routeId }
-    _state.update { it.copy(devices = routes) }
+    _state.update { current ->
+      current.copy(
+        devices = routes,
+        scanTimedOut = if (routes.isNotEmpty()) false else current.scanTimedOut,
+      )
+    }
   }
 
   fun connectToDevice(routeId: String) {
@@ -344,7 +526,6 @@ class ChromecastManager private constructor(private val appContext: Context) {
           resolvedCastUrl = relayUrl
           activeMode = CastTransportMode.LAN_RELAY
         } else {
-          // Fallback to direct URL if phone has no Wi-Fi LAN IP
           resolvedCastUrl = streamUrl
           activeMode = CastTransportMode.DIRECT
         }
@@ -362,9 +543,8 @@ class ChromecastManager private constructor(private val appContext: Context) {
       // Start mediaPlayback Foreground Service + WakeLock + WifiLock so screen-off casting never drops
       CastRelayForegroundService.start(
         context = appContext,
+        title = title,
         deviceName = deviceName,
-        mediaTitle = title,
-        usingRelay = activeMode == CastTransportMode.LAN_RELAY,
       )
 
       val metadata =

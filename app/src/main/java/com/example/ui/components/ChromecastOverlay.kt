@@ -103,15 +103,16 @@ fun CastDevicePickerDialog(
 
   AlertDialog(
     onDismissRequest = onDismiss,
-    containerColor = ObsidianCard,
+    containerColor = com.example.ui.theme.GlassSurfaceElevated,
     titleContentColor = TheaterSnow,
     textContentColor = TheaterSnow,
+    shape = RoundedCornerShape(14.dp),
     icon = {
       Icon(
         imageVector = if (castState.isConnected) Icons.Rounded.CastConnected else Icons.Rounded.Cast,
         contentDescription = null,
-        tint = if (castState.isConnected) EmeraldLive else ProjectorGold,
-        modifier = Modifier.size(34.dp),
+        tint = if (castState.isConnected) EmeraldLive else CinemaCrimson,
+        modifier = Modifier.size(32.dp),
       )
     },
     title = {
@@ -137,9 +138,9 @@ fun CastDevicePickerDialog(
           // Active Connected TV Card
           if (castState.isConnected) {
             Surface(
-              shape = RoundedCornerShape(14.dp),
+              shape = RoundedCornerShape(12.dp),
               color = EmeraldLive.copy(alpha = 0.14f),
-              border = BorderStroke(1.dp, EmeraldLive.copy(alpha = 0.55f)),
+              border = BorderStroke(1.dp, EmeraldLive.copy(alpha = 0.45f)),
               modifier = Modifier.fillMaxWidth(),
             ) {
               Column(
@@ -213,9 +214,9 @@ fun CastDevicePickerDialog(
           // Discovered Chromecast / Google TV Devices
           if (castState.devices.isEmpty()) {
             Surface(
-              shape = RoundedCornerShape(14.dp),
-              color = ObsidianVoid.copy(alpha = 0.72f),
-              border = BorderStroke(1.dp, Color.White.copy(alpha = 0.08f)),
+              shape = RoundedCornerShape(12.dp),
+              color = com.example.ui.theme.GlassSurface,
+              border = BorderStroke(1.dp, com.example.ui.theme.GlassBorder),
               modifier = Modifier.fillMaxWidth(),
             ) {
               Column(
@@ -223,26 +224,54 @@ fun CastDevicePickerDialog(
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.spacedBy(10.dp),
               ) {
-                Row(
-                  verticalAlignment = Alignment.CenterVertically,
-                  horizontalArrangement = Arrangement.spacedBy(10.dp),
-                ) {
-                  CircularProgressIndicator(
-                    color = SapphireAccent,
-                    strokeWidth = 2.5.dp,
-                    modifier = Modifier.size(18.dp),
-                  )
+                if (castState.isScanning) {
+                  Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                  ) {
+                    CircularProgressIndicator(
+                      color = CinemaCrimson,
+                      strokeWidth = 2.5.dp,
+                      modifier = Modifier.size(18.dp),
+                    )
+                    Text(
+                      text = "กำลังค้นหาทีวี Chromecast ใน Wi-Fi…",
+                      style = MaterialTheme.typography.titleSmall,
+                      color = TheaterSnow,
+                    )
+                  }
+                } else {
+                  Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                  ) {
+                    Icon(
+                      imageVector = Icons.Rounded.Wifi,
+                      contentDescription = null,
+                      tint = ProjectorGold,
+                      modifier = Modifier.size(20.dp),
+                    )
+                    Text(
+                      text = "ไม่พบทีวี Chromecast ในเครือข่ายนี้",
+                      style = MaterialTheme.typography.titleSmall,
+                      color = TheaterSnow,
+                      fontWeight = FontWeight.Bold,
+                    )
+                  }
+                }
+                if (castState.mdnsHintNames.isNotEmpty()) {
                   Text(
-                    text = "กำลังค้นหาทีวี Chromecast ใน Wi-Fi…",
-                    style = MaterialTheme.typography.titleSmall,
-                    color = TheaterSnow,
+                    text = "พบสัญญาณ mDNS ในวง Wi-Fi: ${castState.mdnsHintNames.joinToString(", ")} (กำลังซิงค์กับ Google Cast — แตะ 'สแกนใหม่')",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = EmeraldLive,
+                    textAlign = TextAlign.Center,
                   )
                 }
                 Text(
-                  text = "ตรวจสอบว่าโทรศัพท์และทีวี (Chromecast / Google TV / Android TV) เชื่อมต่อ Wi-Fi วงเดียวกัน",
+                  text = "• ตรวจสอบว่าโทรศัพท์และทีวี (Chromecast / Google TV / Android TV) ต่อ Wi-Fi วงเดียวกัน\n• ปิด VPN ชั่วคราว และเปิดสิทธิ์ Local Network / Wi-Fi บนเครื่อง",
                   style = MaterialTheme.typography.bodySmall,
                   color = TheaterSilver,
-                  textAlign = TextAlign.Center,
+                  textAlign = TextAlign.Start,
                 )
               }
             }

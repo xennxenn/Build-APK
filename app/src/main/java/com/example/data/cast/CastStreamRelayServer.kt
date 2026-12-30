@@ -124,63 +124,9 @@ object CastStreamRelayServer {
     val kind: LanEndpointKind,
   )
 
-  data class RelaySessionResult(
-    val streamUrl: String,
-    val ipadWebUrl: String,
-    val vlcCallbackUrl: String,
-    val lanIp: String,
-    val port: Int,
-  )
-
-  fun buildVlcCallbackUrl(streamUrl: String): String {
-    val encoded = URLEncoder.encode(streamUrl, "UTF-8")
-    return "vlc-x-callback://x-callback-url/stream?url=$encoded"
-  }
-
-  /**
-   * Probes whether iPad VLC (which does NOT enforce browser CORS) can play the stream directly
-   * over ANY network (4G/5G to 4G/5G or 5G to Wi-Fi) without custom Referer/Cookie headers.
-   */
-  suspend fun canPlayDirectlyInVlc(
-    client: OkHttpClient,
-    upstreamUrl: String,
-    isHls: Boolean,
-  ): Boolean =
-    withContext(Dispatchers.IO) {
-      if (!SafeUrlValidator.isSafeExternalUrl(upstreamUrl)) return@withContext false
-      runCatching {
-        val reqBuilder =
-          Request.Builder()
-            .url(upstreamUrl)
-            .header("User-Agent", "VLC/3.0.18 LibVLC/3.0.18")
-            .get()
-        // Never send Range on HLS .m3u8 manifests because many CDNs reject partial playlist fetches
-        if (!isHls && !AdBlocker.isHlsUrl(upstreamUrl)) {
-          reqBuilder.header("Range", "bytes=0-1023")
-        }
-        client.newCall(reqBuilder.build()).execute().use { resp ->
-          if (!resp.isSuccessful && resp.code != 206) return@use false
-          val contentType = resp.header("Content-Type").orEmpty().lowercase()
-          if (contentType.contains("text/html")) return@use false
-          if (isHls || AdBlocker.isHlsUrl(upstreamUrl) || contentType.contains("mpegurl")) {
-            val snippet =
-              runCatching {
-                resp.body?.source()?.let { src ->
-                  src.request(512)
-                  src.buffer.clone().readUtf8(minOf(512L, src.buffer.size))
-                }.orEmpty()
-              }.getOrDefault("")
-            snippet.contains("#EXTM3U", ignoreCase = true) || contentType.contains("mpegurl")
-          } else {
-            true
-          }
-        }
-      }.getOrDefault(false)
-    }
-
   /**
    * Returns all reachable private LAN, Hotspot, and Tailscale/VPN IPv4 addresses on this device,
-   * ordered by reliability for iPad / Chromecast connections.
+   * ordered by reliability for Chromecast connections.
    */
   fun getReachableLanEndpoints(context: Context): List<LanEndpoint> {
     val found = linkedMapOf<String, Pair<Int, LanEndpoint>>()
@@ -292,30 +238,8 @@ object CastStreamRelayServer {
     headers: Map<String, String>,
     isHls: Boolean,
   ): String? {
-    return createRelaySession(
-      context = context,
-      client = client,
-      upstreamUrl = upstreamUrl,
-      headers = headers,
-      isHls = isHls,
-    )?.streamUrl
-  }
-
-  /**
-   * Registers an upstream video/HLS stream and returns all endpoints needed for iPad VLC & Safari
-   * (direct LAN stream URL, 1-tap vlc-x-callback URL, and an iPad Safari launcher page).
-   */
-  fun createRelaySession(
-    context: Context,
-    client: OkHttpClient,
-    upstreamUrl: String,
-    headers: Map<String, String>,
-    isHls: Boolean,
-    preferredLanIp: String? = null,
-    title: String = "DooTV",
-  ): RelaySessionResult? {
     if (!SafeUrlValidator.isSafeExternalUrl(upstreamUrl)) return null
-    val lanIp = preferredLanIp?.takeIf { it.isNotBlank() } ?: getDeviceLanIpv4(context) ?: return null
+    val lanIp = getDeviceLanIpv4(context) ?: return null
     val activePort = runCatching { ensureStarted(client) }.getOrNull() ?: return null
     val sessionId = generateRandomToken().take(12)
     sessionConfigs[sessionId] = RelaySessionConfig(headers = headers, lanHost = lanIp)
@@ -323,18 +247,8 @@ object CastStreamRelayServer {
       sessionConfigs.keys.take(12).forEach { sessionConfigs.remove(it) }
     }
     val encodedUrl = URLEncoder.encode(upstreamUrl, "UTF-8")
-    val encodedTitle = URLEncoder.encode(title.take(80), "UTF-8")
     val ext = if (isHls) "playlist.m3u8" else "video.mp4"
-    val streamUrl = "http://$lanIp:$activePort/$ext?t=$accessToken&s=$sessionId&u=$encodedUrl"
-    val ipadWebUrl =
-      "http://$lanIp:$activePort/ipad?t=$accessToken&s=$sessionId&u=$encodedUrl&m=${if (isHls) "1" else "0"}&title=$encodedTitle"
-    return RelaySessionResult(
-      streamUrl = streamUrl,
-      ipadWebUrl = ipadWebUrl,
-      vlcCallbackUrl = buildVlcCallbackUrl(streamUrl),
-      lanIp = lanIp,
-      port = activePort,
-    )
+    return "http://$lanIp:$activePort/$ext?t=$accessToken&s=$sessionId&u=$encodedUrl"
   }
 
   @Synchronized
@@ -428,24 +342,6 @@ object CastStreamRelayServer {
 
       val config = sessionConfigs[sessionId]
       val lanHost = config?.lanHost ?: sock.localAddress?.hostAddress ?: "127.0.0.1"
-
-      // Dedicated iPad Safari / VLC 1-Tap Launcher Page
-      if (path == "/ipad") {
-        val isHlsFlag = params["m"] != "0"
-        val rawTitle = params["title"]?.let { runCatching { URLDecoder.decode(it, "UTF-8") }.getOrNull() }.orEmpty().ifBlank { "DooTV" }
-        val encodedU = URLEncoder.encode(targetUrl, "UTF-8")
-        val ext = if (isHlsFlag) "playlist.m3u8" else "video.mp4"
-        val streamUrl = "http://$lanHost:$port/$ext?t=$accessToken&s=$sessionId&u=$encodedU"
-        val vlcHref = buildVlcCallbackUrl(streamUrl)
-        writeIpadLauncherHtml(
-          output = output,
-          headOnly = method == "HEAD",
-          title = rawTitle,
-          streamUrl = streamUrl,
-          vlcHref = vlcHref,
-        )
-        return
-      }
 
       val client = okHttpClient ?: run {
         writeError(output, 503, "Relay Unavailable")
@@ -612,76 +508,6 @@ object CastStreamRelayServer {
 
   private fun constantTimeEquals(a: String, b: String): Boolean {
     return MessageDigest.isEqual(a.toByteArray(Charsets.UTF_8), b.toByteArray(Charsets.UTF_8))
-  }
-
-  private fun escapeHtml(raw: String): String =
-    raw
-      .replace("&", "&amp;")
-      .replace("<", "&lt;")
-      .replace(">", "&gt;")
-      .replace("\"", "&quot;")
-      .replace("'", "&#39;")
-
-  private fun writeIpadLauncherHtml(
-    output: OutputStream,
-    headOnly: Boolean,
-    title: String,
-    streamUrl: String,
-    vlcHref: String,
-  ) {
-    val safeTitle = escapeHtml(title)
-    val safeStream = escapeHtml(streamUrl)
-    val safeVlc = escapeHtml(vlcHref)
-    val html =
-      """
-      <!DOCTYPE html>
-      <html lang="th">
-      <head>
-        <meta charset="utf-8" />
-        <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover" />
-        <title>$safeTitle • DooTV iPad Cast</title>
-        <style>
-          body{margin:0;background:#0b0d12;color:#f5f7fb;font-family:-apple-system,BlinkMacSystemFont,sans-serif;display:flex;min-height:100vh;align-items:center;justify-content:center;padding:20px;box-sizing:border-box}
-          .card{width:100%;max-width:720px;background:#141823;border:1px solid #262d3f;border-radius:20px;padding:20px;box-shadow:0 20px 50px rgba(0,0,0,.5)}
-          h1{font-size:20px;margin:0 0 8px;line-height:1.35}
-          p{font-size:14px;color:#9aa4b8;margin:0 0 16px}
-          video{width:100%;border-radius:14px;background:#000;max-height:56vh;margin-bottom:16px}
-          .actions{display:flex;flex-wrap:wrap;gap:10px}
-          .btn{display:inline-flex;align-items:center;justify-content:center;padding:13px 18px;border-radius:12px;font-weight:700;font-size:15px;text-decoration:none;border:0;cursor:pointer;flex:1;min-width:190px}
-          .btn-vlc{background:#ff8800;color:#111}
-          .btn-copy{background:#232a3b;color:#f5f7fb}
-          .url{margin-top:14px;padding:10px 12px;background:#0c0f16;border-radius:10px;font-size:12px;color:#7f8aa3;word-break:break-all}
-        </style>
-      </head>
-      <body>
-        <div class="card">
-          <h1>$safeTitle</h1>
-          <p>พร้อมสตรีมจาก Android ไปยัง iPad • กดปุ่มด้านล่างเพื่อเปิดด้วย VLC หรือเล่นผ่าน Safari / AirPlay ได้ทันที</p>
-          <video controls autoplay playsinline src="$safeStream"></video>
-          <div class="actions">
-            <a class="btn btn-vlc" href="$safeVlc">เปิดเล่นด้วย VLC บน iPad</a>
-            <button class="btn btn-copy" onclick="navigator.clipboard&&navigator.clipboard.writeText('$safeStream');this.textContent='คัดลอกลิงก์แล้ว ✓';">คัดลอกลิงก์เข้า VLC</button>
-          </div>
-          <div class="url">$safeStream</div>
-        </div>
-      </body>
-      </html>
-      """.trimIndent()
-    val bytes = html.toByteArray(Charsets.UTF_8)
-    val resp =
-      buildString {
-        append("HTTP/1.1 200 OK\r\n")
-        append("Content-Type: text/html; charset=utf-8\r\n")
-        append("Content-Length: ${bytes.size}\r\n")
-        append("Cache-Control: no-cache\r\n")
-        append(corsHeadersBlock())
-        append("Connection: close\r\n\r\n")
-      }
-    output.write(resp.toByteArray(Charsets.UTF_8))
-    if (!headOnly) {
-      output.write(bytes)
-    }
-    output.flush()
   }
 
   private fun writeError(output: OutputStream, code: Int, message: String) {

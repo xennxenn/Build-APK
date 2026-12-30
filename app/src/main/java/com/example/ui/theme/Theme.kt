@@ -7,7 +7,7 @@ import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.unit.dp
 
-private val ColorMixSurface = androidx.compose.ui.graphics.Color(0xFF282E42)
+private val ColorMixSurface = androidx.compose.ui.graphics.Color(0xFF232632)
 
 private val CineBeamDarkColorScheme =
   darkColorScheme(
@@ -35,18 +35,19 @@ private val CineBeamDarkColorScheme =
     surfaceContainerHigh = ObsidianCard,
     surfaceContainerHighest = ColorMixSurface,
     outline = ObsidianOutline,
-    outlineVariant = ObsidianCard,
+    outlineVariant = GlassBorder,
     error = CinemaCrimsonBright,
     onError = TheaterSnow,
   )
 
+// Crisp Flat Netflix-inspired radii (compact clean geometry, zero bloated pills)
 private val CineBeamShapes =
   Shapes(
-    extraSmall = RoundedCornerShape(6.dp),
-    small = RoundedCornerShape(10.dp),
-    medium = RoundedCornerShape(14.dp),
-    large = RoundedCornerShape(20.dp),
-    extraLarge = RoundedCornerShape(28.dp),
+    extraSmall = RoundedCornerShape(4.dp),
+    small = RoundedCornerShape(8.dp),
+    medium = RoundedCornerShape(10.dp),
+    large = RoundedCornerShape(14.dp),
+    extraLarge = RoundedCornerShape(20.dp),
   )
 
 @Composable

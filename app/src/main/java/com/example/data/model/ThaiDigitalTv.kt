@@ -6,6 +6,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.supervisorScope
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -30,6 +32,7 @@ data class ThaiTvChannel(
   val logoUrl: String = "",
   val refererUrl: String = "",
   val badgeColorHex: Long = 0xFFE50914,
+  val isVerifiedLive: Boolean = false,
 ) {
   val primaryStreamUrl: String
     get() = streamUrls.firstOrNull().orEmpty()
@@ -49,7 +52,7 @@ data class ThaiTvChannel(
     return MovieDetail(
       url = "livetv://th/ch$number/$id",
       title = "ช่อง $number • $name",
-      synopsis = "รับชมทีวีดิจิตอลไทยออนไลน์สดฟรี ช่อง $number ($name) รองรับการเปลี่ยนความคมชัดและอัตราส่วนภาพในตัวเล่น DooTV",
+      synopsis = "รับชมทีวีดิจิตอลไทยและทีวีออนไลน์สดฟรี ช่อง $number ($name) รองรับการเปลี่ยนความคมชัดและอัตราส่วนภาพในตัวเล่น DooTV",
       thumbnailUrl = logoUrl,
       backdropUrl = logoUrl,
       year = "LIVE",
@@ -64,14 +67,79 @@ data class ThaiTvChannel(
 }
 
 object ThaiDigitalTvCatalog {
-  private const val IPTV_THAILAND_M3U_URL = "https://iptv-org.github.io/iptv/countries/th.m3u"
+  // Multi-source public free-to-air Thai M3U playlists (HTTPS only)
+  private val PUBLIC_THAI_PLAYLIST_URLS =
+    listOf(
+      "https://akkradet.github.io/IPTV-THAI/FREETV.m3u",
+      "https://raw.githubusercontent.com/Free-TV/IPTV/master/playlists/playlist_thailand.m3u8",
+      "https://iptv-org.github.io/iptv/countries/th.m3u",
+      "https://iptv-org.github.io/iptv/languages/tha.m3u",
+    )
 
   /**
-   * Complete curated Thailand Digital Terrestrial TV channel lineup (NBTC official numbers)
-   * with verified live HLS (.m3u8) primary & backup streams.
+   * Curated Thailand Digital Terrestrial TV & Free-to-Air Public HLS channels.
+   * Official ByteArk / DLTV / Parliament / global public CDNs come first, and live mirrors
+   * from public Thai M3U playlists are merged and verified in parallel on every refresh.
    */
   val BUILTIN_CHANNELS: List<ThaiTvChannel> =
     listOf(
+      // --- Official High-Reliability Public Thai Channels ---
+      ThaiTvChannel(
+        number = 3,
+        id = "thaipbs",
+        name = "Thai PBS HD (3)",
+        shortName = "ThaiPBS",
+        group = TvChannelGroup.MAIN_HD,
+        streamUrls =
+          listOf(
+            "https://thaipbs-ujxrch.cdn.byteark.com/live/playlist.m3u8",
+            "https://thaipbs-ujxrch.cdn.byteark.com/live/playlist_720p/index.m3u8",
+          ),
+        logoUrl = "https://upload.wikimedia.org/wikipedia/commons/thumb/3/3e/Thai_PBS_logo.svg/512px-Thai_PBS_logo.svg.png",
+        badgeColorHex = 0xFFEF6C00,
+      ),
+      ThaiTvChannel(
+        number = 4,
+        id = "altv4",
+        name = "ALTV ช่อง 4 ทีวีเรียนสนุก",
+        shortName = "ALTV4",
+        group = TvChannelGroup.SPORTS_EDU,
+        streamUrls =
+          listOf(
+            "https://thaipbs-issrfe.cdn.byteark.com/live/playlist.m3u8",
+            "https://thaipbs-issrfe.cdn.byteark.com/live/playlist_720p/index.m3u8",
+          ),
+        logoUrl = "https://upload.wikimedia.org/wikipedia/commons/thumb/0/08/ALTV_Thailand_Logo.svg/512px-ALTV_Thailand_Logo.svg.png",
+        badgeColorHex = 0xFF00897B,
+      ),
+      ThaiTvChannel(
+        number = 2,
+        id = "nbt2hd",
+        name = "NBT 2HD (สทท.)",
+        shortName = "NBT2",
+        group = TvChannelGroup.NEWS,
+        streamUrls =
+          listOf(
+            "https://cdn-edge-ott.prd.go.th/live_vlc/smil:c30f-959f-5191-7403-8250.smil/playlist.m3u8",
+            "https://prd-nbt-live.cdn.byteark.com/live/playlist.m3u8",
+          ),
+        logoUrl = "https://upload.wikimedia.org/wikipedia/commons/thumb/8/86/NBT_2HD_Logo.png/512px-NBT_2HD_Logo.png",
+        badgeColorHex = 0xFF1565C0,
+      ),
+      ThaiTvChannel(
+        number = 10,
+        id = "parliament10",
+        name = "ทีวีรัฐสภา (ช่อง 10)",
+        shortName = "รัฐสภา",
+        group = TvChannelGroup.NEWS,
+        streamUrls =
+          listOf(
+            "https://tv-live.tpchannel.org/live/tv.m3u8",
+            "https://cdn6.goprimetime.info/feed/202004221437/index.m3u8",
+          ),
+        badgeColorHex = 0xFF5D4037,
+      ),
+      // --- Major Thai Digital Terrestrial TV Channels (enriched live from public Thai M3U playlists) ---
       ThaiTvChannel(
         number = 33,
         id = "3hd",
@@ -150,7 +218,7 @@ object ThaiDigitalTvCatalog {
         group = TvChannelGroup.ENTERTAINMENT,
         streamUrls =
           listOf(
-            "https://rumble.com/live-hls-dvr/QK6l2_u7Kds/playlist.m3u8",
+            "https://lb1-live-mv.v2h-cdn.com/hls/ffca/workpoint/workpoint.m3u8",
           ),
         logoUrl = "https://i.imgur.com/zq6Xshf.png",
         badgeColorHex = 0xFF6A1B9A,
@@ -198,101 +266,28 @@ object ThaiDigitalTvCatalog {
         badgeColorHex = 0xFF00838F,
       ),
       ThaiTvChannel(
-        number = 3,
-        id = "thaipbs",
-        name = "Thai PBS (ช่อง 3)",
-        shortName = "ThaiPBS",
-        group = TvChannelGroup.NEWS,
-        streamUrls =
-          listOf(
-            "https://thaipbs-live.cdn.byteark.com/live/playlist_1080p/index.m3u8",
-            "https://live-us1.thaimomo.com/live-as/chThaipbshd-2/playlist.m3u8",
-          ),
-        logoUrl = "https://i.imgur.com/CwalZjr.png",
-        refererUrl = "https://www.thaipbs.or.th/",
-        badgeColorHex = 0xFFE65100,
-      ),
-      ThaiTvChannel(
-        number = 2,
-        id = "nbt2hd",
-        name = "NBT 2 HD (ช่อง 2)",
-        shortName = "NBT2",
-        group = TvChannelGroup.NEWS,
-        streamUrls =
-          listOf(
-            "https://cdn-edge.iiptvcdn.com/live_event/smil:f180-054a-38d7-ce66-f7cf.smil/playlist.m3u8",
-          ),
-        logoUrl = "https://i.imgur.com/IJh6SHb.png",
-        badgeColorHex = 0xFF283593,
-      ),
-      ThaiTvChannel(
         number = 5,
         id = "tv5hd",
         name = "ททบ.5 HD (ช่อง 5)",
-        shortName = "ททบ.5",
-        group = TvChannelGroup.MAIN_HD,
-        streamUrls =
-          listOf(
-            "https://live-us1.thaimomo.com/live-as/ch5hd-2/playlist.m3u8",
-            "https://639bc5877c5fe.streamlock.net/tv5hdlive/tv5hdlive/playlist.m3u8",
-          ),
-        logoUrl = "https://i.imgur.com/wOIaqg7.png",
-        badgeColorHex = 0xFFC62828,
-      ),
-      ThaiTvChannel(
-        number = 27,
-        id = "ch8",
-        name = "ช่อง 8 (27)",
-        shortName = "ช่อง 8",
-        group = TvChannelGroup.ENTERTAINMENT,
-        streamUrls =
-          listOf(
-            "https://live-us1.thaimomo.com/live-as/cheight-3/playlist.m3u8",
-            "https://live-us1.thaimomo.com/live-as/cheight-2/playlist.m3u8",
-          ),
-        logoUrl = "https://i.imgur.com/P3c5jAu.png",
-        badgeColorHex = 0xFFAD1457,
-      ),
-      ThaiTvChannel(
-        number = 25,
-        id = "gmm25",
-        name = "GMM 25",
-        shortName = "GMM25",
-        group = TvChannelGroup.ENTERTAINMENT,
-        streamUrls =
-          listOf(
-            "https://lb1-live-mv.v2h-cdn.com/hls/ffbf/ugvhgvh/ugvhgvh.m3u8",
-          ),
-        logoUrl = "https://i.imgur.com/uARba6N.png",
-        refererUrl = "https://www.gmm25.com/",
-        badgeColorHex = 0xFFD84315,
-      ),
-      ThaiTvChannel(
-        number = 24,
-        id = "true4u",
-        name = "True4U (ช่อง 24)",
-        shortName = "True4U",
-        group = TvChannelGroup.ENTERTAINMENT,
-        streamUrls =
-          listOf(
-            "https://lb1-live-mv.v2h-cdn.com/hls/ffca/mifainp/mifainp.m3u8",
-          ),
-        logoUrl = "https://i.imgur.com/O6Xre1O.png",
-        refererUrl = "https://true4u.com/",
-        badgeColorHex = 0xFFD32F2F,
-      ),
-      ThaiTvChannel(
-        number = 22,
-        id = "nationtv",
-        name = "Nation TV (ช่อง 22)",
-        shortName = "Nation22",
+        shortName = "TV5",
         group = TvChannelGroup.NEWS,
         streamUrls =
           listOf(
-            "https://live-us1.thaimomo.com/live-as/chNation-3/playlist.m3u8",
+            "https://live-us1.thaimomo.com/live-as/ch5hd-3/playlist.m3u8",
           ),
-        logoUrl = "https://i.imgur.com/h3TY38F.png",
-        badgeColorHex = 0xFFFF8F00,
+        badgeColorHex = 0xFFC62828,
+      ),
+      ThaiTvChannel(
+        number = 7,
+        id = "tsports7",
+        name = "T Sports 7 (ทีสปอร์ต)",
+        shortName = "TSports7",
+        group = TvChannelGroup.SPORTS_EDU,
+        streamUrls =
+          listOf(
+            "https://live-us1.thaimomo.com/live-as/tsport-3/playlist.m3u8",
+          ),
+        badgeColorHex = 0xFF2E7D32,
       ),
       ThaiTvChannel(
         number = 16,
@@ -302,11 +297,57 @@ object ThaiDigitalTvCatalog {
         group = TvChannelGroup.NEWS,
         streamUrls =
           listOf(
-            "https://lb1-live-mv.v2h-cdn.com/hls/ffdc/mugvhogvho/mugvhogvho.m3u8",
+            "https://lb1-live-mv.v2h-cdn.com/hls/ffca/tnn16/tnn16.m3u8",
           ),
-        logoUrl = "https://i.imgur.com/skpvuKq.png",
-        refererUrl = "https://www.tnnthailand.com/",
-        badgeColorHex = 0xFFF57C00,
+        badgeColorHex = 0xFFD84315,
+      ),
+      ThaiTvChannel(
+        number = 22,
+        id = "nationtv",
+        name = "เนชั่นทีวี 22",
+        shortName = "Nation22",
+        group = TvChannelGroup.NEWS,
+        streamUrls =
+          listOf(
+            "https://live-us1.thaimomo.com/live-as/chnation-3/playlist.m3u8",
+          ),
+        badgeColorHex = 0xFFC62828,
+      ),
+      ThaiTvChannel(
+        number = 24,
+        id = "true4u",
+        name = "True4U ช่อง 24",
+        shortName = "True4U",
+        group = TvChannelGroup.ENTERTAINMENT,
+        streamUrls =
+          listOf(
+            "https://lb1-live-mv.v2h-cdn.com/hls/ffca/true4u/true4u.m3u8",
+          ),
+        badgeColorHex = 0xFFD32F2F,
+      ),
+      ThaiTvChannel(
+        number = 25,
+        id = "gmm25",
+        name = "GMM25 (ช่อง 25)",
+        shortName = "GMM25",
+        group = TvChannelGroup.ENTERTAINMENT,
+        streamUrls =
+          listOf(
+            "https://lb1-live-mv.v2h-cdn.com/hls/ffca/gmm25/gmm25.m3u8",
+          ),
+        badgeColorHex = 0xFF1976D2,
+      ),
+      ThaiTvChannel(
+        number = 27,
+        id = "ch8",
+        name = "ช่อง 8 (27)",
+        shortName = "ช่อง8",
+        group = TvChannelGroup.ENTERTAINMENT,
+        streamUrls =
+          listOf(
+            "https://live-us1.thaimomo.com/live-as/ch8-3/playlist.m3u8",
+          ),
+        badgeColorHex = 0xFFE53935,
       ),
       ThaiTvChannel(
         number = 18,
@@ -316,141 +357,60 @@ object ThaiDigitalTvCatalog {
         group = TvChannelGroup.NEWS,
         streamUrls =
           listOf(
-            "https://lb1-live-mv.v2h-cdn.com/hls/ffda/jkn18/jkn18.m3u8",
+            "https://lb1-live-mv.v2h-cdn.com/hls/ffca/jkn18/jkn18.m3u8",
           ),
-        logoUrl = "https://i.imgur.com/m4nPR2L.png",
-        refererUrl = "https://www.jknglobal.com/",
-        badgeColorHex = 0xFF5E35B1,
-      ),
-      ThaiTvChannel(
-        number = 7,
-        id = "tsports7",
-        name = "T Sports 7 (กีฬา)",
-        shortName = "TSports7",
-        group = TvChannelGroup.SPORTS_EDU,
-        streamUrls =
-          listOf(
-            "https://live-us1.thaimomo.com/live-as/chtsport-1/playlist.m3u8",
-          ),
-        logoUrl = "https://i.imgur.com/KyI0s5n.png",
-        badgeColorHex = 0xFF00695C,
-      ),
-      ThaiTvChannel(
-        number = 10,
-        id = "parliament10",
-        name = "สถานีวิทยุโทรทัศน์รัฐสภา (ช่อง 10)",
-        shortName = "รัฐสภา",
-        group = TvChannelGroup.NEWS,
-        streamUrls =
-          listOf(
-            "https://tv-live.tpchannel.org/live/tv.m3u8",
-          ),
-        logoUrl = "https://i.imgur.com/Okcnmt6.png",
-        badgeColorHex = 0xFF455A64,
-      ),
-      ThaiTvChannel(
-        number = 4,
-        id = "altv4",
-        name = "ALTV 4 (ทีวีเรียนสนุก)",
-        shortName = "ALTV4",
-        group = TvChannelGroup.SPORTS_EDU,
-        streamUrls =
-          listOf(
-            "https://thaipbs-ujxrch.cdn.byteark.com/live/playlist_1080p/index.m3u8",
-          ),
-        logoUrl = "https://i.imgur.com/MCbCSWv.png",
-        refererUrl = "https://www.altv.tv/",
-        badgeColorHex = 0xFF3949AB,
+        badgeColorHex = 0xFF8E24AA,
       ),
       ThaiTvChannel(
         number = 77,
         id = "topnews",
-        name = "TOP News",
-        shortName = "TOPNews",
+        name = "TOP NEWS ทีวีออนไลน์",
+        shortName = "TOPNEWS",
         group = TvChannelGroup.NEWS,
         streamUrls =
           listOf(
-            "https://live.topnews.co.th/hls/topnews_a_720.m3u8",
+            "https://live.topnews.co.th/hls/topnews_720.m3u8",
           ),
-        logoUrl = "https://i.imgur.com/tRFnV9M.png",
         badgeColorHex = 0xFFB71C1C,
       ),
+      // --- Official DLTV Thailand Free Educational Channels (High Uptime CDN) ---
       ThaiTvChannel(
-        number = 78,
-        id = "news1",
-        name = "NEWS1",
-        shortName = "NEWS1",
-        group = TvChannelGroup.NEWS,
-        streamUrls =
-          listOf(
-            "https://live-us1.thaimomo.com/live-as/chnews1-2/playlist.m3u8",
-          ),
-        badgeColorHex = 0xFF37474F,
-      ),
-      ThaiTvChannel(
-        number = 186,
+        number = 101,
         id = "dltv1",
         name = "DLTV 1 (การศึกษาทางไกล)",
         shortName = "DLTV1",
         group = TvChannelGroup.SPORTS_EDU,
-        streamUrls =
-          listOf(
-            "https://cdn-live.dltv.ac.th/dltv01.m3u8",
-          ),
-        logoUrl = "https://i.imgur.com/nLzdGeX.png",
-        badgeColorHex = 0xFF1565C0,
+        streamUrls = listOf("https://cdn-live.dltv.ac.th/dltv01.m3u8"),
+        badgeColorHex = 0xFF00796B,
       ),
       ThaiTvChannel(
-        number = 187,
+        number = 102,
         id = "dltv2",
         name = "DLTV 2 (การศึกษาทางไกล)",
         shortName = "DLTV2",
         group = TvChannelGroup.SPORTS_EDU,
         streamUrls = listOf("https://cdn-live.dltv.ac.th/dltv02.m3u8"),
-        logoUrl = "https://i.imgur.com/nLzdGeX.png",
-        badgeColorHex = 0xFF1976D2,
+        badgeColorHex = 0xFF00796B,
       ),
       ThaiTvChannel(
-        number = 188,
+        number = 103,
         id = "dltv3",
         name = "DLTV 3 (การศึกษาทางไกล)",
         shortName = "DLTV3",
         group = TvChannelGroup.SPORTS_EDU,
         streamUrls = listOf("https://cdn-live.dltv.ac.th/dltv03.m3u8"),
-        logoUrl = "https://i.imgur.com/nLzdGeX.png",
-        badgeColorHex = 0xFF1E88E5,
+        badgeColorHex = 0xFF00796B,
       ),
       ThaiTvChannel(
-        number = 189,
+        number = 104,
         id = "dltv4",
         name = "DLTV 4 (การศึกษาทางไกล)",
         shortName = "DLTV4",
         group = TvChannelGroup.SPORTS_EDU,
         streamUrls = listOf("https://cdn-live.dltv.ac.th/dltv04.m3u8"),
-        logoUrl = "https://i.imgur.com/nLzdGeX.png",
-        badgeColorHex = 0xFF0288D1,
+        badgeColorHex = 0xFF00796B,
       ),
-      ThaiTvChannel(
-        number = 190,
-        id = "dltv5",
-        name = "DLTV 5 (การศึกษาทางไกล)",
-        shortName = "DLTV5",
-        group = TvChannelGroup.SPORTS_EDU,
-        streamUrls = listOf("https://cdn-live.dltv.ac.th/dltv05.m3u8"),
-        logoUrl = "https://i.imgur.com/nLzdGeX.png",
-        badgeColorHex = 0xFF0097A7,
-      ),
-      ThaiTvChannel(
-        number = 191,
-        id = "dltv6",
-        name = "DLTV 6 (การศึกษาทางไกล)",
-        shortName = "DLTV6",
-        group = TvChannelGroup.SPORTS_EDU,
-        streamUrls = listOf("https://cdn-live.dltv.ac.th/dltv06.m3u8"),
-        logoUrl = "https://i.imgur.com/nLzdGeX.png",
-        badgeColorHex = 0xFF00838F,
-      ),
-      // --- Verified Global Free-to-Air HD Online Channels (Open Public HLS, Zero Paywall) ---
+      // --- Verified High-Uptime International Free-to-Air Public HLS Channels ---
       ThaiTvChannel(
         number = 301,
         id = "nhk_world",
@@ -461,87 +421,24 @@ object ThaiDigitalTvCatalog {
           listOf(
             "https://nhkwlive-ojp.akamaized.net/hls/live/2003459/nhkwlive-ojp-en/index.m3u8",
           ),
-        logoUrl = "https://i.imgur.com/p9B52V8.png",
-        badgeColorHex = 0xFF0D47A1,
+        badgeColorHex = 0xFF1565C0,
       ),
       ThaiTvChannel(
         number = 302,
-        id = "redbull_tv",
-        name = "Red Bull TV HD (กีฬา/สารคดี)",
-        shortName = "RedBull",
-        group = TvChannelGroup.SPORTS_EDU,
-        streamUrls =
-          listOf(
-            "https://rbmn-live.akamaized.net/hls/live/590964/BoRB-AT/master.m3u8",
-          ),
-        logoUrl = "https://i.imgur.com/7R72h3v.png",
-        badgeColorHex = 0xFFC62828,
-      ),
-      ThaiTvChannel(
-        number = 303,
-        id = "arirang_tv",
-        name = "Arirang TV HD (เกาหลีใต้)",
-        shortName = "Arirang",
-        group = TvChannelGroup.INTERNATIONAL,
-        streamUrls =
-          listOf(
-            "https://amdlive-ch01-ctnd-com.akamaized.net/arirang_1ch/smil:arirang_1ch.smil/playlist.m3u8",
-          ),
-        logoUrl = "https://i.imgur.com/qQ9yC1t.png",
-        badgeColorHex = 0xFFAD1457,
-      ),
-      ThaiTvChannel(
-        number = 304,
-        id = "cgtn_doc",
-        name = "CGTN Documentary HD (สารคดี)",
-        shortName = "CGTN Doc",
-        group = TvChannelGroup.SPORTS_EDU,
-        streamUrls =
-          listOf(
-            "https://news.cgtn.com/resource/live/document/cgtn-doc.m3u8",
-          ),
-        badgeColorHex = 0xFF00695C,
-      ),
-      ThaiTvChannel(
-        number = 305,
-        id = "nasa_tv",
-        name = "NASA TV Public HD (อวกาศ)",
-        shortName = "NASA TV",
-        group = TvChannelGroup.SPORTS_EDU,
-        streamUrls =
-          listOf(
-            "https://ntv1.akamaized.net/hls/live/2014075/NASA-NTV1-HLS/master.m3u8",
-          ),
-        badgeColorHex = 0xFF1A237E,
-      ),
-      ThaiTvChannel(
-        number = 306,
-        id = "cna_singapore",
-        name = "CNA Asia HD (ข่าวเอเชีย)",
-        shortName = "CNA",
-        group = TvChannelGroup.INTERNATIONAL,
-        streamUrls =
-          listOf(
-            "https://d2e1asnsl7br7b.cloudfront.net/7782e205e72f43aeb4a48ec97f66ebbe/index.m3u8",
-          ),
-        badgeColorHex = 0xFFB71C1C,
-      ),
-      ThaiTvChannel(
-        number = 307,
         id = "aljazeera_en",
         name = "Al Jazeera English HD",
-        shortName = "AJE",
+        shortName = "AlJazeera",
         group = TvChannelGroup.INTERNATIONAL,
         streamUrls =
           listOf(
             "https://live-hls-web-aje.getaj.net/AJE/index.m3u8",
           ),
-        badgeColorHex = 0xFFE65100,
+        badgeColorHex = 0xFFF57C00,
       ),
       ThaiTvChannel(
-        number = 308,
+        number = 303,
         id = "dw_english",
-        name = "DW English HD (สารคดี/ข่าว)",
+        name = "DW English HD (เยอรมนี)",
         shortName = "DW",
         group = TvChannelGroup.INTERNATIONAL,
         streamUrls =
@@ -551,7 +448,31 @@ object ThaiDigitalTvCatalog {
         badgeColorHex = 0xFF0277BD,
       ),
       ThaiTvChannel(
-        number = 309,
+        number = 304,
+        id = "cna_singapore",
+        name = "CNA (Channel NewsAsia HD)",
+        shortName = "CNA",
+        group = TvChannelGroup.INTERNATIONAL,
+        streamUrls =
+          listOf(
+            "https://d2e1asnsl7br7b.cloudfront.net/7782e205e72f43aeb4a48ec97f66ebbe/index.m3u8",
+          ),
+        badgeColorHex = 0xFFC62828,
+      ),
+      ThaiTvChannel(
+        number = 305,
+        id = "arirang_tv",
+        name = "Arirang TV HD (เกาหลี)",
+        shortName = "Arirang",
+        group = TvChannelGroup.INTERNATIONAL,
+        streamUrls =
+          listOf(
+            "https://amdlive-ch01-ctnd-com.akamaized.net/arirang_1ch/smil:arirang_1ch.smil/playlist.m3u8",
+          ),
+        badgeColorHex = 0xFF283593,
+      ),
+      ThaiTvChannel(
+        number = 306,
         id = "france24_en",
         name = "France 24 English HD",
         shortName = "France24",
@@ -563,7 +484,7 @@ object ThaiDigitalTvCatalog {
         badgeColorHex = 0xFF00838F,
       ),
       ThaiTvChannel(
-        number = 310,
+        number = 307,
         id = "euronews_en",
         name = "Euronews English HD",
         shortName = "Euronews",
@@ -575,7 +496,7 @@ object ThaiDigitalTvCatalog {
         badgeColorHex = 0xFF1565C0,
       ),
       ThaiTvChannel(
-        number = 311,
+        number = 308,
         id = "abc_news_live",
         name = "ABC News Live HD",
         shortName = "ABC News",
@@ -587,7 +508,7 @@ object ThaiDigitalTvCatalog {
         badgeColorHex = 0xFF283593,
       ),
       ThaiTvChannel(
-        number = 312,
+        number = 309,
         id = "bloomberg_asia",
         name = "Bloomberg TV Asia (เศรษฐกิจ)",
         shortName = "Bloomberg",
@@ -599,7 +520,7 @@ object ThaiDigitalTvCatalog {
         badgeColorHex = 0xFF263238,
       ),
       ThaiTvChannel(
-        number = 313,
+        number = 310,
         id = "cgtn_en",
         name = "CGTN News HD",
         shortName = "CGTN",
@@ -611,16 +532,16 @@ object ThaiDigitalTvCatalog {
         badgeColorHex = 0xFF37474F,
       ),
       ThaiTvChannel(
-        number = 314,
-        id = "fashion_tv",
-        name = "FashionTV HD (ไลฟ์สไตล์)",
-        shortName = "FashionTV",
-        group = TvChannelGroup.ONLINE_VARIETY,
+        number = 311,
+        id = "nasa_plus",
+        name = "NASA TV Public HD",
+        shortName = "NASA",
+        group = TvChannelGroup.SPORTS_EDU,
         streamUrls =
           listOf(
-            "https://fash1043.cloudycdn.services/slive/_definst_/ftv_ftv_midnite_k1y_27049_midnite_secr_108_hls.smil/playlist.m3u8",
+            "https://ntv1.akamaized.net/hls/live/2014075/NASA-NTV1-HLS/master.m3u8",
           ),
-        badgeColorHex = 0xFF6A1B9A,
+        badgeColorHex = 0xFF0D47A1,
       ),
     )
 
@@ -636,119 +557,242 @@ object ThaiDigitalTvCatalog {
       0xFF5E35B1,
     )
 
+  private data class ParsedM3uEntry(
+    val channelId: String,
+    val title: String,
+    val logo: String,
+    val groupTitle: String,
+    val url: String,
+    val referer: String,
+  )
+
   /**
-   * Fetches fresh live stream URLs from public iptv-org Thailand M3U playlists,
-   * prepends working mirrors onto existing channels, AND dynamically discovers additional
-   * free-to-air Thai online TV channels (movies, cartoons, regional, music, variety, news).
+   * Fetches fresh HTTPS live stream URLs from multiple public free-to-air Thai M3U playlists in parallel,
+   * merges working mirrors onto built-in channels, probes reachability concurrently, promotes verified
+   * live HTTP 200 streams to index 0, and drops dead extra online channels so users always get working TV!
    */
   suspend fun fetchMergedLiveChannels(okHttpClient: OkHttpClient): List<ThaiTvChannel> =
     withContext(Dispatchers.IO) {
+      val fetchClient =
+        okHttpClient.newBuilder()
+          .connectTimeout(6, TimeUnit.SECONDS)
+          .readTimeout(8, TimeUnit.SECONDS)
+          .build()
+
+      // 1. Download all public free-to-air Thai M3U playlists in parallel
+      val parsedEntries =
+        supervisorScope {
+          PUBLIC_THAI_PLAYLIST_URLS.map { playlistUrl ->
+            async { parseM3uPlaylist(fetchClient, playlistUrl) }
+          }.awaitAll().flatten()
+        }
+
       val baseMap = BUILTIN_CHANNELS.associateBy { it.id }.toMutableMap()
-      val discoveredById = mutableMapOf<String, MutableList<String>>()
+      val discoveredById = mutableMapOf<String, MutableList<Pair<String, String>>>()
       val extraOnlineChannels = LinkedHashMap<String, ThaiTvChannel>()
-      val playlistUrls =
-        listOf(
-          IPTV_THAILAND_M3U_URL,
-          "https://iptv-org.github.io/iptv/languages/tha.m3u",
-        )
       var nextExtraNumber = 201
 
-      for (playlistUrl in playlistUrls) {
-        runCatching {
-          val req = Request.Builder().url(playlistUrl).build()
-          okHttpClient.newCall(req).execute().use { resp ->
-            if (!resp.isSuccessful) return@use
-            val lines = resp.body?.string().orEmpty().lines()
-            var pendingId = ""
-            var pendingTitle = ""
-            var pendingLogo = ""
-            var pendingGroupTitle = ""
-            var pendingSkip = false
-
-            lines.forEach { rawLine ->
-              val line = rawLine.trim()
-              if (line.startsWith("#EXTINF")) {
-                val tvgId =
-                  Regex("""tvg-id="([^"]+)"""").find(line)?.groupValues?.getOrNull(1).orEmpty().lowercase()
-                val logo =
-                  Regex("""tvg-logo="([^"]+)"""").find(line)?.groupValues?.getOrNull(1).orEmpty().trim()
-                val groupAttr =
-                  Regex("""group-title="([^"]+)"""").find(line)?.groupValues?.getOrNull(1).orEmpty().trim()
-                val rawTitle = line.substringAfterLast(",").trim()
-                val titleLower = rawTitle.lowercase()
-                pendingSkip =
-                  titleLower.contains("[geo-blocked]") ||
-                    titleLower.contains("geo-blocked") ||
-                    rawTitle.isBlank()
-                pendingTitle =
-                  rawTitle
-                    .replace(Regex("""\s*\[[^\]]+\]"""), "")
-                    .replace(Regex("""\s*\(\d+p\)""", RegexOption.IGNORE_CASE), "")
-                    .trim()
-                pendingLogo = logo
-                pendingGroupTitle = groupAttr
-                pendingId = matchChannelId(tvgId, titleLower)
-              } else if (
-                !pendingSkip &&
-                  line.startsWith("http", ignoreCase = true) &&
-                  SafeUrlValidator.isSafeExternalUrl(line)
-              ) {
-                if (pendingId.isNotEmpty()) {
-                  val list = discoveredById.getOrPut(pendingId) { mutableListOf() }
-                  if (!list.contains(line)) {
-                    list.add(line)
-                  }
-                } else if (pendingTitle.length in 2..48) {
-                  val extraId =
-                    "online_" +
-                      pendingTitle.lowercase().replace(Regex("""[^a-z0-9ก-๙]+"""), "_").trim('_').take(28)
-                  if (extraId.length > 7 && !baseMap.containsKey(extraId)) {
-                    val existingExtra = extraOnlineChannels[extraId]
-                    if (existingExtra != null) {
-                      if (!existingExtra.streamUrls.contains(line)) {
-                        extraOnlineChannels[extraId] =
-                          existingExtra.copy(streamUrls = existingExtra.streamUrls + line)
-                      }
-                    } else if (extraOnlineChannels.size < 45) {
-                      val group = detectExtraChannelGroup(pendingTitle, pendingGroupTitle)
-                      extraOnlineChannels[extraId] =
-                        ThaiTvChannel(
-                          number = nextExtraNumber++,
-                          id = extraId,
-                          name = pendingTitle,
-                          shortName = pendingTitle.take(10),
-                          group = group,
-                          streamUrls = listOf(line),
-                          logoUrl = pendingLogo,
-                          badgeColorHex = EXTRA_BADGE_COLORS[extraOnlineChannels.size % EXTRA_BADGE_COLORS.size],
-                        )
-                    }
-                  }
-                }
-                pendingId = ""
-                pendingTitle = ""
-                pendingLogo = ""
-                pendingGroupTitle = ""
-                pendingSkip = false
+      for (entry in parsedEntries) {
+        if (entry.channelId.isNotEmpty()) {
+          val list = discoveredById.getOrPut(entry.channelId) { mutableListOf() }
+          if (list.none { it.first == entry.url }) {
+            list.add(entry.url to entry.referer)
+          }
+        } else if (entry.title.length in 2..48) {
+          val extraId =
+            "online_" +
+              entry.title.lowercase().replace(Regex("""[^a-z0-9ก-๙]+"""), "_").trim('_').take(28)
+          if (extraId.length > 7 && !baseMap.containsKey(extraId)) {
+            val existingExtra = extraOnlineChannels[extraId]
+            if (existingExtra != null) {
+              if (!existingExtra.streamUrls.contains(entry.url)) {
+                extraOnlineChannels[extraId] =
+                  existingExtra.copy(
+                    streamUrls = existingExtra.streamUrls + entry.url,
+                    refererUrl = existingExtra.refererUrl.ifBlank { entry.referer },
+                  )
               }
+            } else if (extraOnlineChannels.size < 40) {
+              val group = detectExtraChannelGroup(entry.title, entry.groupTitle)
+              extraOnlineChannels[extraId] =
+                ThaiTvChannel(
+                  number = nextExtraNumber++,
+                  id = extraId,
+                  name = entry.title,
+                  shortName = entry.title.take(10),
+                  group = group,
+                  streamUrls = listOf(entry.url),
+                  logoUrl = entry.logo,
+                  refererUrl = entry.referer,
+                  badgeColorHex = EXTRA_BADGE_COLORS[extraOnlineChannels.size % EXTRA_BADGE_COLORS.size],
+                )
             }
           }
         }
       }
 
-      discoveredById.forEach { (channelId, freshUrls) ->
+      discoveredById.forEach { (channelId, freshPairs) ->
         val existing = baseMap[channelId] ?: return@forEach
-        // Prepend freshly fetched URLs ahead of built-in fallback mirrors, preserving uniqueness
+        val freshUrls = freshPairs.map { it.first }
+        val freshReferer = freshPairs.firstOrNull { it.second.isNotBlank() }?.second.orEmpty()
+        // Prepend freshly fetched HTTPS mirrors ahead of built-in fallback URLs
         val mergedUrls = (freshUrls + existing.streamUrls).distinct()
-        baseMap[channelId] = existing.copy(streamUrls = mergedUrls)
+        baseMap[channelId] =
+          existing.copy(
+            streamUrls = mergedUrls,
+            refererUrl = existing.refererUrl.ifBlank { freshReferer },
+          )
       }
 
-      extraOnlineChannels.values.forEach { ch ->
-        baseMap[ch.id] = ch
-      }
+      val builtInIds = BUILTIN_CHANNELS.map { it.id }.toSet()
+      val allCandidates = (baseMap.values + extraOnlineChannels.values).toList()
 
-      baseMap.values.sortedBy { it.number }
+      // 2. Fast parallel reachability verification (max 12 concurrent probes, 3.2s timeout)
+      // Promotes live HTTP 200 streams to index 0 and drops dead extra M3U entries!
+      val probeClient =
+        okHttpClient.newBuilder()
+          .connectTimeout(3200, TimeUnit.MILLISECONDS)
+          .readTimeout(3200, TimeUnit.MILLISECONDS)
+          .writeTimeout(3200, TimeUnit.MILLISECONDS)
+          .build()
+      val semaphore = Semaphore(12)
+
+      val verifiedChannels =
+        supervisorScope {
+          allCandidates.map { ch ->
+            async {
+              semaphore.withPermit {
+                val httpsCandidates = ch.streamUrls.filter { it.startsWith("https://", ignoreCase = true) }
+                val workingUrls = mutableListOf<String>()
+                for (url in httpsCandidates.take(5)) {
+                  if (isStreamUrlReachable(probeClient, url, ch.refererUrl)) {
+                    workingUrls.add(url)
+                    if (workingUrls.size >= 2) break // 2 live streams per channel is plenty
+                  }
+                }
+                if (workingUrls.isNotEmpty()) {
+                  val remaining = httpsCandidates.filterNot { it in workingUrls }
+                  ch.copy(
+                    streamUrls = workingUrls + remaining,
+                    isVerifiedLive = true,
+                  )
+                } else if (ch.id in builtInIds) {
+                  // Keep major built-in channels even if transient probe failed, but mark unverified so verified channels sort first
+                  ch.copy(
+                    streamUrls = httpsCandidates.ifEmpty { ch.streamUrls },
+                    isVerifiedLive = false,
+                  )
+                } else {
+                  // Drop dead extra M3U channels so the Live TV grid stays clean and playable
+                  null
+                }
+              }
+            }
+          }.awaitAll().filterNotNull()
+        }
+
+      // Sort: verified live channels first, then by official channel number
+      verifiedChannels.sortedWith(
+        compareByDescending<ThaiTvChannel> { it.isVerifiedLive }.thenBy { it.number }
+      )
     }
+
+  private fun parseM3uPlaylist(client: OkHttpClient, playlistUrl: String): List<ParsedM3uEntry> {
+    val entries = mutableListOf<ParsedM3uEntry>()
+    runCatching {
+      val req =
+        Request.Builder()
+          .url(playlistUrl)
+          .header("User-Agent", com.example.data.network.SiteScraperService.DESKTOP_USER_AGENT)
+          .build()
+      client.newCall(req).execute().use { resp ->
+        if (!resp.isSuccessful) return@use
+        val lines = resp.body?.string().orEmpty().lines()
+        var pendingId = ""
+        var pendingTitle = ""
+        var pendingLogo = ""
+        var pendingGroupTitle = ""
+        var pendingReferer = ""
+        var pendingSkip = false
+
+        lines.forEach { rawLine ->
+          val line = rawLine.trim()
+          when {
+            line.startsWith("#EXTINF", ignoreCase = true) -> {
+              val tvgId =
+                Regex("""tvg-id="([^"]+)"""").find(line)?.groupValues?.getOrNull(1).orEmpty().lowercase()
+              val logo =
+                Regex("""tvg-logo="([^"]+)"""").find(line)?.groupValues?.getOrNull(1).orEmpty().trim()
+              val groupAttr =
+                Regex("""group-title="([^"]+)"""").find(line)?.groupValues?.getOrNull(1).orEmpty().trim()
+              val inlineRef =
+                Regex("""http-referrer="([^"]+)"""").find(line)?.groupValues?.getOrNull(1).orEmpty().trim()
+              val rawTitle = line.substringAfterLast(",").trim()
+              val titleLower = rawTitle.lowercase()
+              pendingSkip =
+                titleLower.contains("[geo-blocked]") ||
+                  titleLower.contains("geo-blocked") ||
+                  titleLower.contains("[not 24/7]") ||
+                  rawTitle.isBlank()
+              pendingTitle =
+                rawTitle
+                  .replace(Regex("""\s*\[[^\]]+\]"""), "")
+                  .replace(Regex("""\s*\(\d+p\)""", RegexOption.IGNORE_CASE), "")
+                  .trim()
+              pendingLogo = logo.takeIf { it.startsWith("https://", ignoreCase = true) }.orEmpty()
+              pendingGroupTitle = groupAttr
+              pendingReferer = inlineRef
+              pendingId = matchChannelId(tvgId, titleLower)
+            }
+
+            line.startsWith("#EXTVLCOPT:http-referrer=", ignoreCase = true) -> {
+              pendingReferer = line.substringAfter("=", "").trim()
+            }
+
+            // Strictly HTTPS because Android network_security_config forbids cleartext HTTP
+            !pendingSkip &&
+              line.startsWith("https://", ignoreCase = true) &&
+              SafeUrlValidator.isSafeExternalUrl(line) -> {
+              val cleanUrl = line.substringBefore("|").trim()
+              val pipeRef =
+                if (line.contains("|Referer=", ignoreCase = true)) {
+                  line.substringAfter("|Referer=", "").substringBefore("&").trim()
+                } else {
+                  ""
+                }
+              entries.add(
+                ParsedM3uEntry(
+                  channelId = pendingId,
+                  title = pendingTitle,
+                  logo = pendingLogo,
+                  groupTitle = pendingGroupTitle,
+                  url = cleanUrl,
+                  referer = pendingReferer.ifBlank { pipeRef },
+                )
+              )
+              pendingId = ""
+              pendingTitle = ""
+              pendingLogo = ""
+              pendingGroupTitle = ""
+              pendingReferer = ""
+              pendingSkip = false
+            }
+
+            line.startsWith("http://", ignoreCase = true) -> {
+              // Skip insecure HTTP stream (blocked by network_security_config) and reset state
+              pendingId = ""
+              pendingTitle = ""
+              pendingLogo = ""
+              pendingGroupTitle = ""
+              pendingReferer = ""
+              pendingSkip = false
+            }
+          }
+        }
+      }
+    }
+    return entries
+  }
 
   private fun detectExtraChannelGroup(title: String, groupTitle: String): TvChannelGroup {
     val combined = "$title $groupTitle".lowercase()
@@ -768,7 +812,7 @@ object ThaiDigitalTvCatalog {
 
   /**
    * Probes candidate live TV URLs in parallel (DNS + HTTP 2xx + valid HLS/media response)
-   * so ExoPlayer never receives an unresolvable/dead host that crashes with UnknownHostException.
+   * so ExoPlayer never receives an unresolvable/dead host.
    */
   suspend fun resolveBestLiveStreamUrl(
     okHttpClient: OkHttpClient,
@@ -796,7 +840,10 @@ object ThaiDigitalTvCatalog {
             .map { idx ->
               async {
                 val candidate = urls[idx]
-                if (isStreamUrlReachable(probeClient, candidate, channel.refererUrl)) {
+                if (
+                  candidate.startsWith("https://", ignoreCase = true) &&
+                    isStreamUrlReachable(probeClient, candidate, channel.refererUrl)
+                ) {
                   idx to candidate
                 } else {
                   null
@@ -814,6 +861,7 @@ object ThaiDigitalTvCatalog {
     refererUrl: String = "",
   ): Boolean =
     withContext(Dispatchers.IO) {
+      if (!url.startsWith("https://", ignoreCase = true)) return@withContext false
       if (!SafeUrlValidator.isSafeExternalUrl(url)) return@withContext false
       val isHls =
         url.contains(".m3u8", ignoreCase = true) ||
@@ -827,7 +875,6 @@ object ThaiDigitalTvCatalog {
               .url(url)
               .header("User-Agent", com.example.data.network.SiteScraperService.DESKTOP_USER_AGENT)
               .header("Accept", "*/*")
-          // Never send Range header on HLS .m3u8 manifests — many live TV CDNs reject Range with 416/403!
           if (!isHls) {
             reqBuilder.header("Range", "bytes=0-2047")
           }
@@ -846,7 +893,14 @@ object ThaiDigitalTvCatalog {
               }.getOrDefault("")
             val looksLikeHtmlError =
               contentType.contains("text/html") && !snippet.contains("#EXTM3U", ignoreCase = true)
-            !looksLikeHtmlError
+            if (looksLikeHtmlError) return@use false
+            if (isHls) {
+              snippet.contains("#EXTM3U", ignoreCase = true) ||
+                contentType.contains("mpegurl") ||
+                contentType.contains("vnd.apple")
+            } else {
+              true
+            }
           }
         }.getOrDefault(false)
       }
@@ -858,29 +912,28 @@ object ThaiDigitalTvCatalog {
 
   private fun matchChannelId(tvgId: String, titleLower: String): String =
     when {
-      tvgId.startsWith("3hd.") || titleLower.contains("ch3") || titleLower.contains("3hd") -> "3hd"
-      tvgId.startsWith("channel7.") || titleLower.contains("ch7") || titleLower.contains("7hd") -> "ch7hd"
-      tvgId.startsWith("one31.") || titleLower.contains("one 31") || titleLower.contains("one31") -> "one31"
-      tvgId.startsWith("thairathtv.") || titleLower.contains("thairath") -> "thairath"
-      tvgId.startsWith("amarintv.") || titleLower.contains("amarin") -> "amarin"
-      tvgId.startsWith("workpointtv.") || titleLower.contains("workpoint") -> "workpoint"
-      tvgId.startsWith("mono29.") || titleLower.contains("mono29") || titleLower.contains("mono 29") -> "mono29"
-      tvgId.startsWith("mcothd.") || titleLower.contains("mcot") -> "mcot"
-      tvgId.startsWith("pptv") || titleLower.contains("pptv") -> "pptv36"
-      tvgId.startsWith("thaipbs.") || titleLower.contains("thaipbs") || titleLower.contains("thai pbs") -> "thaipbs"
-      tvgId.startsWith("nbt2hd.") || titleLower.contains("nbt") -> "nbt2hd"
-      tvgId.startsWith("channel5.") || titleLower.contains("tv5") -> "tv5hd"
-      tvgId.startsWith("channel8.") || titleLower.contains("ch8") -> "ch8"
-      tvgId.startsWith("gmm25.") || titleLower.contains("gmm25") || titleLower.contains("gmm 25") -> "gmm25"
-      tvgId.startsWith("true4u.") || titleLower.contains("true4u") -> "true4u"
-      tvgId.startsWith("nationtv.") || titleLower.contains("nation tv") -> "nationtv"
+      tvgId.startsWith("3hd.") || titleLower.contains("ch3") || titleLower.contains("3hd") || titleLower.contains("ช่อง 3") || titleLower.contains("ช่อง3") -> "3hd"
+      tvgId.startsWith("channel7.") || titleLower.contains("ch7") || titleLower.contains("7hd") || titleLower.contains("ช่อง 7") || titleLower.contains("ช่อง7") -> "ch7hd"
+      tvgId.startsWith("one31.") || titleLower.contains("one 31") || titleLower.contains("one31") || titleLower.contains("ช่องวัน") || titleLower.contains("วัน 31") -> "one31"
+      tvgId.startsWith("thairathtv.") || titleLower.contains("thairath") || titleLower.contains("ไทยรัฐ") -> "thairath"
+      tvgId.startsWith("amarintv.") || titleLower.contains("amarin") || titleLower.contains("อมรินทร์") -> "amarin"
+      tvgId.startsWith("workpointtv.") || titleLower.contains("workpoint") || titleLower.contains("เวิร์คพอยท์") -> "workpoint"
+      tvgId.startsWith("mono29.") || titleLower.contains("mono29") || titleLower.contains("mono 29") || titleLower.contains("โมโน") -> "mono29"
+      tvgId.startsWith("mcothd.") || titleLower.contains("mcot") || titleLower.contains("ช่อง 9") || titleLower.contains("ช่อง9") -> "mcot"
+      tvgId.startsWith("pptv") || titleLower.contains("pptv") || titleLower.contains("พีพีทีวี") -> "pptv36"
+      tvgId.startsWith("thaipbs.") || titleLower.contains("thaipbs") || titleLower.contains("thai pbs") || titleLower.contains("ไทยพีบีเอส") -> "thaipbs"
+      tvgId.startsWith("nbt2hd.") || titleLower.contains("nbt") || titleLower.contains("สทท") -> "nbt2hd"
+      tvgId.startsWith("channel5.") || titleLower.contains("tv5") || titleLower.contains("ททบ.5") || titleLower.contains("ช่อง 5") -> "tv5hd"
+      tvgId.startsWith("channel8.") || titleLower.contains("ch8") || titleLower.contains("ช่อง 8") || titleLower.contains("ช่อง8") -> "ch8"
+      tvgId.startsWith("gmm25.") || titleLower.contains("gmm25") || titleLower.contains("gmm 25") || titleLower.contains("จีเอ็มเอ็ม") -> "gmm25"
+      tvgId.startsWith("true4u.") || titleLower.contains("true4u") || titleLower.contains("ทรูโฟร์ยู") -> "true4u"
+      tvgId.startsWith("nationtv.") || titleLower.contains("nation tv") || titleLower.contains("เนชั่น") -> "nationtv"
       tvgId.startsWith("tnn16.") || titleLower.contains("tnn") -> "tnn16"
       tvgId.startsWith("jkn18.") || titleLower.contains("jkn") -> "jkn18"
-      tvgId.startsWith("tsports7.") || titleLower.contains("t sports") -> "tsports7"
-      tvgId.startsWith("thaiparliament") || titleLower.contains("parliament") -> "parliament10"
+      tvgId.startsWith("tsports7.") || titleLower.contains("t sports") || titleLower.contains("ทีสปอร์ต") -> "tsports7"
+      tvgId.startsWith("thaiparliament") || titleLower.contains("parliament") || titleLower.contains("รัฐสภา") -> "parliament10"
       tvgId.startsWith("altv.") || titleLower.contains("altv") -> "altv4"
-      tvgId.startsWith("topnews.") || titleLower.contains("top news") -> "topnews"
-      tvgId.startsWith("news1.") || titleLower.contains("news1") -> "news1"
+      tvgId.startsWith("topnews.") || titleLower.contains("top news") || titleLower.contains("ท็อปนิวส์") -> "topnews"
       else -> ""
     }
 }

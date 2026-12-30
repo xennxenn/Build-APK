@@ -26,10 +26,10 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.Info
+import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Close
-import androidx.compose.material.icons.rounded.Favorite
-import androidx.compose.material.icons.rounded.FavoriteBorder
-import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Star
 import androidx.compose.material3.Icon
@@ -75,6 +75,11 @@ import com.example.data.network.SiteScraperService
 import com.example.ui.theme.CinemaCrimson
 import com.example.ui.theme.EmeraldLive
 import com.example.ui.theme.FocusRingWhite
+import com.example.ui.theme.GlassBarSurface
+import com.example.ui.theme.GlassBorder
+import com.example.ui.theme.GlassHighlight
+import com.example.ui.theme.GlassSurface
+import com.example.ui.theme.GlassSurfaceAction
 import com.example.ui.theme.ObsidianCard
 import com.example.ui.theme.ObsidianSurface
 import com.example.ui.theme.ObsidianVoid
@@ -191,14 +196,14 @@ fun CinemaRemoteIconButton(
   onClick: () -> Unit,
   modifier: Modifier = Modifier,
   iconTint: Color = TheaterSnow,
-  containerColor: Color = ObsidianVoid.copy(alpha = 0.78f),
+  containerColor: Color = GlassSurfaceAction,
   iconSize: Dp = 20.dp,
 ) {
   val interactionSource = remember { MutableInteractionSource() }
   val isFocused by interactionSource.collectIsFocusedAsState()
   val scale by
     animateFloatAsState(
-      targetValue = if (isFocused) 1.12f else 1f,
+      targetValue = if (isFocused) 1.08f else 1f,
       animationSpec = spring(stiffness = Spring.StiffnessMediumLow),
       label = "remote_icon_scale",
     )
@@ -210,8 +215,8 @@ fun CinemaRemoteIconButton(
     color = if (isFocused) CinemaCrimson else containerColor,
     border =
       BorderStroke(
-        width = if (isFocused) 2.dp else 1.dp,
-        color = if (isFocused) FocusRingWhite else Color.White.copy(alpha = 0.16f),
+        width = if (isFocused) 1.5.dp else 1.dp,
+        color = if (isFocused) FocusRingWhite else GlassBorder,
       ),
     modifier = modifier.size(48.dp).scale(scale),
   ) {
@@ -244,18 +249,18 @@ fun CinemaPosterCard(
 
   val scale by
     animateFloatAsState(
-      targetValue = if (isFocused) 1.06f else 1f,
+      targetValue = if (isFocused) 1.04f else 1f,
       animationSpec = spring(stiffness = Spring.StiffnessMedium),
       label = "poster_scale",
     )
-  val borderWidth = if (isFocused) 3.dp else 1.dp
-  val borderColor = if (isFocused) FocusRingWhite else Color.White.copy(alpha = 0.09f)
+  val borderWidth = if (isFocused) 2.dp else 1.dp
+  val borderColor = if (isFocused) FocusRingWhite else GlassBorder
 
-  // Single focus target via Surface(onClick = ...) so TV D-Pad moves 1-to-1 and OK activates immediately
+  // Flat Netflix-style sharp poster card with hairline glass edge (zero bulky drop shadows)
   Surface(
     onClick = onClick,
     interactionSource = interactionSource,
-    shape = RoundedCornerShape(14.dp),
+    shape = RoundedCornerShape(6.dp),
     color = Color.Transparent,
     modifier =
       modifier
@@ -269,21 +274,9 @@ fun CinemaPosterCard(
         modifier =
           Modifier.fillMaxWidth()
             .aspectRatio(2f / 3f)
-            .then(
-              if (isFocused) {
-                Modifier.shadow(
-                  elevation = 16.dp,
-                  shape = RoundedCornerShape(14.dp),
-                  ambientColor = CinemaCrimson,
-                  spotColor = CinemaCrimson,
-                )
-              } else {
-                Modifier
-              }
-            )
-            .clip(RoundedCornerShape(14.dp))
+            .clip(RoundedCornerShape(6.dp))
             .background(ObsidianCard)
-            .border(borderWidth, borderColor, RoundedCornerShape(14.dp))
+            .border(borderWidth, borderColor, RoundedCornerShape(6.dp))
       ) {
         CinemaRemoteImage(
           url = movie.thumbnailUrl,
@@ -411,12 +404,12 @@ fun ContinueWatchingCard(
     Surface(
       onClick = onResume,
       interactionSource = interactionSource,
-      shape = RoundedCornerShape(16.dp),
-      color = ObsidianCard,
+      shape = RoundedCornerShape(8.dp),
+      color = GlassSurface,
       border =
         BorderStroke(
-          width = if (isFocused) 3.dp else 1.dp,
-          color = if (isFocused) FocusRingWhite else Color.White.copy(alpha = 0.1f),
+          width = if (isFocused) 2.dp else 1.dp,
+          color = if (isFocused) FocusRingWhite else GlassBorder,
         ),
       modifier =
         Modifier.fillMaxWidth()
@@ -547,8 +540,9 @@ fun CinemaHeroBillboard(
       modifier
         .fillMaxWidth()
         .height(heroHeight)
-        .clip(RoundedCornerShape(22.dp))
+        .clip(RoundedCornerShape(12.dp))
         .background(ObsidianSurface)
+        .border(1.dp, GlassBorder, RoundedCornerShape(12.dp))
   ) {
     CinemaRemoteImage(
       url = movie.thumbnailUrl,
@@ -646,7 +640,7 @@ fun CinemaHeroBillboard(
 
       Spacer(modifier = Modifier.height(4.dp))
 
-      Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+      Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
         CinemaActionButton(
           text = stringResource(R.string.hero_play_now),
           icon = Icons.Rounded.PlayArrow,
@@ -654,25 +648,25 @@ fun CinemaHeroBillboard(
           onClick = onPlayNow,
           modifier = Modifier.testTag("hero_play_button"),
         )
-        CinemaActionButton(
-          text = stringResource(R.string.hero_details),
-          icon = Icons.Rounded.Info,
-          primary = false,
-          onClick = onViewDetail,
-          modifier = Modifier.testTag("hero_detail_button"),
-        )
         if (onToggleFavorite != null) {
           CinemaActionButton(
             text =
-              if (isFavorite) stringResource(R.string.detail_remove_favorite)
-              else stringResource(R.string.detail_add_favorite),
-            icon = if (isFavorite) Icons.Rounded.Favorite else Icons.Rounded.FavoriteBorder,
+              if (isFavorite) "ในรายการของฉัน"
+              else "รายการของฉัน",
+            icon = if (isFavorite) Icons.Rounded.Check else Icons.Rounded.Add,
             primary = false,
             selected = isFavorite,
             onClick = onToggleFavorite,
             modifier = Modifier.testTag("hero_favorite_button"),
           )
         }
+        CinemaActionButton(
+          text = stringResource(R.string.hero_details),
+          icon = Icons.Outlined.Info,
+          primary = false,
+          onClick = onViewDetail,
+          modifier = Modifier.testTag("hero_detail_button"),
+        )
       }
     }
   }
@@ -691,48 +685,50 @@ fun CinemaActionButton(
   val isFocused by interactionSource.collectIsFocusedAsState()
   val scale by
     animateFloatAsState(
-      targetValue = if (isFocused) 1.06f else 1f,
+      targetValue = if (isFocused) 1.04f else 1f,
       animationSpec = spring(stiffness = Spring.StiffnessMediumLow),
       label = "btn_scale",
     )
 
+  // Netflix Flat + Glassmorphism button palette:
+  // Primary = crisp pure white flat button with black label/icon (focused = Netflix Crimson)
+  // Secondary = frosted translucent glass with crisp hairline border
   val containerColor =
     when {
-      primary && isFocused -> FocusRingWhite
-      primary -> CinemaCrimson
-      selected -> SapphireAccent.copy(alpha = 0.25f)
-      isFocused -> Color.White.copy(alpha = 0.22f)
-      else -> ObsidianCard.copy(alpha = 0.9f)
+      primary && isFocused -> CinemaCrimson
+      primary -> TheaterSnow
+      selected -> CinemaCrimson.copy(alpha = 0.24f)
+      isFocused -> GlassHighlight
+      else -> GlassSurfaceAction
     }
   val contentColor =
     when {
-      primary && isFocused -> ObsidianVoid
-      primary -> TheaterSnow
-      selected -> SapphireAccent
+      primary && isFocused -> TheaterSnow
+      primary -> ObsidianVoid
       else -> TheaterSnow
     }
 
   Surface(
     onClick = onClick,
     interactionSource = interactionSource,
-    shape = RoundedCornerShape(12.dp),
+    shape = RoundedCornerShape(6.dp),
     color = containerColor,
     contentColor = contentColor,
     border =
       BorderStroke(
-        width = if (isFocused) 2.dp else 1.dp,
+        width = if (isFocused) 1.5.dp else 1.dp,
         color =
           when {
             isFocused -> FocusRingWhite
-            selected -> SapphireAccent
-            primary -> CinemaCrimson
-            else -> Color.White.copy(alpha = 0.22f)
+            selected -> CinemaCrimson
+            primary -> TheaterSnow
+            else -> GlassBorder
           },
       ),
-    modifier = modifier.height(50.dp).scale(scale),
+    modifier = modifier.height(48.dp).scale(scale),
   ) {
     Row(
-      modifier = Modifier.padding(horizontal = 20.dp),
+      modifier = Modifier.padding(horizontal = 18.dp),
       verticalAlignment = Alignment.CenterVertically,
       horizontalArrangement = Arrangement.Center,
     ) {
@@ -740,14 +736,14 @@ fun CinemaActionButton(
         Icon(
           imageVector = icon,
           contentDescription = null,
-          modifier = Modifier.size(22.dp),
+          modifier = Modifier.size(21.dp),
         )
-        Spacer(modifier = Modifier.width(8.dp))
+        Spacer(modifier = Modifier.width(7.dp))
       }
       Text(
         text = text,
         style = MaterialTheme.typography.labelLarge,
-        fontWeight = FontWeight.SemiBold,
+        fontWeight = FontWeight.Bold,
         maxLines = 1,
         overflow = TextOverflow.Ellipsis,
       )
@@ -767,7 +763,7 @@ fun CinemaFilterChip(
   val isFocused by interactionSource.collectIsFocusedAsState()
   val scale by
     animateFloatAsState(
-      targetValue = if (isFocused) 1.05f else 1f,
+      targetValue = if (isFocused) 1.04f else 1f,
       animationSpec = spring(stiffness = Spring.StiffnessMediumLow),
       label = "chip_scale",
     )
@@ -775,33 +771,34 @@ fun CinemaFilterChip(
   Surface(
     onClick = onClick,
     interactionSource = interactionSource,
-    shape = RoundedCornerShape(50),
+    shape = RoundedCornerShape(8.dp),
     color =
       when {
         selected -> accentColor
-        isFocused -> Color.White.copy(alpha = 0.2f)
-        else -> ObsidianCard
+        isFocused -> GlassHighlight
+        else -> GlassSurface
       },
     contentColor = if (selected && accentColor == ProjectorGold) ObsidianVoid else TheaterSnow,
     border =
       BorderStroke(
-        width = if (isFocused) 2.dp else 1.dp,
+        width = if (isFocused) 1.5.dp else 1.dp,
         color =
           when {
             isFocused -> FocusRingWhite
             selected -> accentColor
-            else -> Color.White.copy(alpha = 0.14f)
+            else -> GlassBorder
           },
       ),
     modifier = modifier.height(48.dp).scale(scale),
   ) {
     Box(
-      modifier = Modifier.padding(horizontal = 18.dp),
+      modifier = Modifier.padding(horizontal = 16.dp),
       contentAlignment = Alignment.Center,
     ) {
       Text(
         text = label,
         style = MaterialTheme.typography.labelLarge,
+        fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
         maxLines = 1,
         overflow = TextOverflow.Ellipsis,
       )
@@ -819,7 +816,7 @@ fun CinemaBadge(
   Box(
     modifier =
       modifier
-        .clip(RoundedCornerShape(6.dp))
+        .clip(RoundedCornerShape(4.dp))
         .background(containerColor)
         .padding(horizontal = 7.dp, vertical = 3.dp)
   ) {

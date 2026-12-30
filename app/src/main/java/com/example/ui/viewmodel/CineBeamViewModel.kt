@@ -951,10 +951,10 @@ class CineBeamViewModel(
   fun openWebUnlockForDetail(detail: MovieDetail, selectedTrack: AudioTrack) {
     val fallbackSource =
       VideoServerSource(
-        id = "web_unlock_${detail.url.hashCode()}",
-        label = "ปลดล็อคผ่านหน้าเว็บ",
+        id = "web_auto_${detail.url.hashCode()}",
+        label = "สตรีมอัตโนมัติ",
         audioTrack = selectedTrack,
-        episodeLabel = "เลือกตอนจากหน้าเว็บ",
+        episodeLabel = "สตรีมหลัก",
         embedOrPageUrl = detail.url,
         refererUrl = detail.url,
       )
@@ -971,7 +971,7 @@ class CineBeamViewModel(
             isDirectMedia = false,
             isHls = false,
             headers = mapOf("User-Agent" to SiteScraperService.DESKTOP_USER_AGENT, "Referer" to detail.url),
-            sourceLabel = "ปลดล็อคผ่านหน้าเว็บ",
+            sourceLabel = "สตรีมอัตโนมัติ",
           ),
         isResolving = false,
         errorMessage = null,

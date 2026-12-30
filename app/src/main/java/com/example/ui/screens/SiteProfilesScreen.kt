@@ -65,7 +65,8 @@ import com.example.ui.components.CinemaRemoteIconButton
 import com.example.ui.theme.CinemaCrimson
 import com.example.ui.theme.EmeraldLive
 import com.example.ui.theme.FocusRingWhite
-import com.example.ui.theme.ObsidianCard
+import com.example.ui.theme.GlassBorder
+import com.example.ui.theme.GlassSurface
 import com.example.ui.theme.ObsidianOutline
 import com.example.ui.theme.ObsidianVoid
 import com.example.ui.theme.ProjectorGold
@@ -193,9 +194,9 @@ fun SiteProfilesScreen(
     // Add New Custom Site Profile Form
     item {
       Surface(
-        shape = RoundedCornerShape(18.dp),
-        color = ObsidianCard,
-        border = BorderStroke(1.dp, Color.White.copy(alpha = 0.09f)),
+        shape = RoundedCornerShape(12.dp),
+        color = GlassSurface,
+        border = BorderStroke(1.dp, GlassBorder),
         modifier = Modifier.fillMaxWidth().widthIn(max = 780.dp),
       ) {
         Column(
@@ -335,16 +336,16 @@ private fun SiteProfileCard(
     Surface(
       onClick = onSelect,
       interactionSource = interactionSource,
-      shape = RoundedCornerShape(16.dp),
-      color = if (isActive) CinemaCrimson.copy(alpha = 0.16f) else ObsidianCard,
+      shape = RoundedCornerShape(10.dp),
+      color = if (isActive) CinemaCrimson.copy(alpha = 0.16f) else GlassSurface,
       border =
         BorderStroke(
-          width = if (isFocused || isActive) 2.5.dp else 1.dp,
+          width = if (isFocused || isActive) 2.dp else 1.dp,
           color =
             when {
               isFocused -> FocusRingWhite
               isActive -> CinemaCrimson
-              else -> Color.White.copy(alpha = 0.1f)
+              else -> GlassBorder
             },
         ),
       modifier = Modifier.weight(1f).scale(scale).testTag("profile_card_${profile.id}"),
@@ -430,7 +431,7 @@ private fun SiteProfileCard(
         icon = Icons.Rounded.DeleteOutline,
         contentDescription = "ลบโปรไฟล์",
         iconTint = TheaterSnow,
-        containerColor = ObsidianCard,
+        containerColor = GlassSurface,
         onClick = onDelete,
         modifier = Modifier.testTag("profile_delete_${profile.id}"),
       )
